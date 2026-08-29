@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import {
   Game,
   type DeathStats,
@@ -15,6 +16,7 @@ import {
   type HudSnapshot,
   type RadarDot,
 } from '@/game/engine';
+import { NetClient, type LobbyPlayer } from '@/game/net';
 
 interface FeedItem {
   id: number;
@@ -153,6 +155,7 @@ function Minimap({ hud }: { hud: HudSnapshot }) {
       boss: '#ff3b1f',
       ammo: '#e8c74a',
       health: '#4fd06a',
+      ally: '#57d977',
     };
 
     for (const d of hud.radar) {
@@ -266,6 +269,19 @@ export default function GameShell() {
   const [sens, setSens] = useState(1);
   const [muted, setMuted] = useState(false);
 
+  // multiplayer lobby state
+  const netRef = useRef<NetClient | null>(null);
+  const isHostRef = useRef(false);
+  const [screen, setScreen] = useState<'menu' | 'mp' | 'lobby'>('menu');
+  const [callsign, setCallsign] = useState(() => `Operator-${Math.floor(100 + Math.random() * 900)}`);
+  const [joinCode, setJoinCode] = useState('');
+  const [roomCode, setRoomCode] = useState('');
+  const [lobbyPlayers, setLobbyPlayers] = useState<LobbyPlayer[]>([]);
+  const [isHost, setIsHost] = useState(false);
+  const [mpError, setMpError] = useState('');
+  const [mpBusy, setMpBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+
   useEffect(() => {
     mountedRef.current = true;
     const el = containerRef.current;
@@ -340,6 +356,8 @@ export default function GameShell() {
       mountedRef.current = false;
       window.clearTimeout(bestTimer);
       delete (window as unknown as { __sandstorm?: Game }).__sandstorm;
+      netRef.current?.disconnect();
+      netRef.current = null;
       game.dispose();
       gameRef.current = null;
     };
@@ -358,11 +376,126 @@ export default function GameShell() {
   const handleRestart = useCallback(() => {
     setDeathStats(null);
     gameRef.current?.restart();
+    if (isHostRef.current) netRef.current?.requestRestart();
   }, []);
 
   const toggleMute = useCallback(() => {
     if (gameRef.current) setMuted(gameRef.current.toggleMute());
   }, []);
+
+  // ------------------------------------------------------- multiplayer UI
+
+  const attachNetHandlers = useCallback((net: NetClient) => {
+    net.onLobby = (players) => {
+      if (mountedRef.current) setLobbyPlayers(players);
+    };
+    net.onPromoted = (h) => {
+      isHostRef.current = h;
+      if (mountedRef.current) setIsHost(h);
+    };
+    net.onStart = () => {
+      const g = gameRef.current;
+      const n = netRef.current;
+      if (g && n) g.startMultiplayer(n, isHostRef.current ? 'host' : 'client');
+    };
+    net.onDisbanded = () => {
+      if (!mountedRef.current) return;
+      setScreen('menu');
+      setMpError('HOST DISCONNECTED — SQUAD DISBANDED');
+      setLobbyPlayers([]);
+      setRoomCode('');
+    };
+  }, []);
+
+  const handleCreateSquad = useCallback(async () => {
+    if (mpBusy) return;
+    setMpBusy(true);
+    setMpError('');
+    const net = new NetClient();
+    netRef.current = net;
+    attachNetHandlers(net);
+    try {
+      await net.waitReady();
+      const ack = await net.create(callsign.trim() || 'Commander');
+      if (!ack.ok) {
+        setMpError(ack.error ?? 'FAILED TO CREATE SQUAD');
+        net.disconnect();
+        netRef.current = null;
+        return;
+      }
+      isHostRef.current = true;
+      setIsHost(true);
+      setRoomCode(ack.code ?? '');
+      setLobbyPlayers(ack.players ?? []);
+      setScreen('lobby');
+    } catch (e) {
+      setMpError(e instanceof Error ? e.message : 'CONNECTION FAILED');
+      net.disconnect();
+      netRef.current = null;
+    } finally {
+      setMpBusy(false);
+    }
+  }, [callsign, attachNetHandlers, mpBusy]);
+
+  const handleJoinSquad = useCallback(async () => {
+    if (mpBusy) return;
+    const code = joinCode.trim().toUpperCase();
+    if (code.length < 4) {
+      setMpError('ENTER A VALID SQUAD CODE');
+      return;
+    }
+    setMpBusy(true);
+    setMpError('');
+    const net = new NetClient();
+    netRef.current = net;
+    attachNetHandlers(net);
+    try {
+      await net.waitReady();
+      const ack = await net.join(code, callsign.trim() || 'Operator');
+      if (!ack.ok) {
+        setMpError(ack.error ?? 'SQUAD NOT FOUND');
+        net.disconnect();
+        netRef.current = null;
+        return;
+      }
+      isHostRef.current = false;
+      setIsHost(false);
+      setRoomCode(ack.code ?? code);
+      setLobbyPlayers(ack.players ?? []);
+      setScreen('lobby');
+    } catch (e) {
+      setMpError(e instanceof Error ? e.message : 'CONNECTION FAILED');
+      net.disconnect();
+      netRef.current = null;
+    } finally {
+      setMpBusy(false);
+    }
+  }, [callsign, joinCode, attachNetHandlers, mpBusy]);
+
+  const handleLobbyDeploy = useCallback(() => {
+    // host starts; the server relays mp:started to every other squad member
+    netRef.current?.start();
+  }, []);
+
+  const handleLeaveSquad = useCallback(() => {
+    netRef.current?.disconnect();
+    netRef.current = null;
+    gameRef.current?.leaveToMenu();
+    setScreen('menu');
+    setLobbyPlayers([]);
+    setRoomCode('');
+    setMpError('');
+  }, []);
+
+  const copyCode = useCallback(() => {
+    try {
+      void navigator.clipboard.writeText(roomCode);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* clipboard unavailable */
+    }
+  }, [roomCode]);
 
   // prune stale pips periodically
   useEffect(() => {
@@ -380,6 +513,21 @@ export default function GameShell() {
       {/* ================================ HUD ================================ */}
       {playing && hud && (
         <div className="pointer-events-none absolute inset-0 text-white">
+          {/* click-to-capture overlay (multiplayer deploy) */}
+          {!hud.locked && (
+            <div
+              className="pointer-events-auto absolute inset-0 flex items-center justify-center bg-black/55"
+              onClick={() => gameRef.current?.requestLock()}
+            >
+              <div className="rounded-md border border-amber-400/40 bg-black/70 px-8 py-6 text-center">
+                <div className="text-lg font-bold tracking-[0.3em] text-amber-300">CLICK TO ENGAGE</div>
+                <div className="mt-1 text-[11px] tracking-[0.2em] text-white/60">
+                  CAPTURE MOUSE TO CONTROL YOUR OPERATOR
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* compass */}
           <div className="absolute left-1/2 top-3 -translate-x-1/2">
             <Compass hud={hud} pips={pips} />
@@ -399,17 +547,47 @@ export default function GameShell() {
             )}
           </div>
 
-          {/* score panel top-left */}
-          <div className="absolute left-4 top-4 rounded-sm border border-white/10 bg-black/40 px-3 py-2 backdrop-blur-[2px]">
-            <div className="text-[10px] tracking-[0.3em] text-white/60">SCORE</div>
-            <div className="text-2xl font-bold leading-none tracking-wider">{hud.score.toLocaleString()}</div>
-            <div className="mt-1 flex gap-3 text-[11px] text-white/75">
-              <span>KILLS {hud.kills}</span>
-              <span>TIME {fmtTime(hud.timeAlive)}</span>
+          {/* score panel + squad, top-left */}
+          <div className="absolute left-4 top-4 flex flex-col items-start gap-2">
+            <div className="rounded-sm border border-white/10 bg-black/40 px-3 py-2 backdrop-blur-[2px]">
+              <div className="text-[10px] tracking-[0.3em] text-white/60">SCORE</div>
+              <div className="text-2xl font-bold leading-none tracking-wider">{hud.score.toLocaleString()}</div>
+              <div className="mt-1 flex gap-3 text-[11px] text-white/75">
+                <span>KILLS {hud.kills}</span>
+                <span>TIME {fmtTime(hud.timeAlive)}</span>
+              </div>
+              <div className="mt-0.5 text-[10px] tracking-[0.2em] text-amber-300/90">
+                THREAT LV.{hud.threatLevel} · HOSTILES {hud.enemiesAlive}
+              </div>
+              {hud.mpMode && (
+                <div className="mt-1 text-[10px] tracking-[0.25em] text-emerald-300/90">
+                  SQUAD {hud.squadCode}
+                </div>
+              )}
             </div>
-            <div className="mt-0.5 text-[10px] tracking-[0.2em] text-amber-300/90">
-              THREAT LV.{hud.threatLevel} · HOSTILES {hud.enemiesAlive}
-            </div>
+
+            {hud.mpMode && hud.squad.length > 1 && (
+              <div className="w-[190px] rounded-sm border border-white/10 bg-black/40 px-3 py-2 backdrop-blur-[2px]">
+                <div className="mb-1 text-[10px] tracking-[0.3em] text-emerald-300/80">SQUAD</div>
+                {hud.squad.map((m, i) => (
+                  <div key={`${m.name}-${i}`} className="mb-1.5 last:mb-0">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-white/85">
+                        {m.host ? <span className="mr-1 text-amber-300">★</span> : null}
+                        {m.name}
+                      </span>
+                      <span className="text-white/50">{m.kills}K</span>
+                    </div>
+                    <div className="mt-0.5 h-[3px] w-full overflow-hidden rounded-sm bg-white/15">
+                      <div
+                        className={`h-full ${m.hp > 40 ? 'bg-emerald-400/80' : 'bg-red-500'}`}
+                        style={{ width: `${Math.max(0, Math.min(100, m.hp))}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* kill feed top-right */}
@@ -528,7 +706,7 @@ export default function GameShell() {
       )}
 
       {/* ============================ START MENU ============================ */}
-      {phase === 'menu' && (
+      {phase === 'menu' && screen === 'menu' && (
         <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(60,50,30,0.88),rgba(8,8,6,0.97))]">
           <div className="w-[560px] max-w-[92vw] rounded-lg border border-white/10 bg-black/55 p-8 text-white shadow-2xl backdrop-blur">
             <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // TRAINING SERVER</div>
@@ -536,9 +714,9 @@ export default function GameShell() {
               OPERATION <span className="text-amber-300">SANDSTORM</span>
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-white/70">
-              Open-world desert survival. Permanent daylight. Hostile patrols respawn — sometimes.
-              Random ammo drops from kills. Bosses escalate the fight, and every death introduces
-              a new enemy variant. How long can you hold the zone?
+              Open-world desert survival. Permanent daylight. Every hostile patrols, hunts and
+              fires back. Random ammo drops from kills. Bosses escalate the fight, and every death
+              introduces a new enemy variant. Hold the zone solo or deploy as a squad.
             </p>
 
             <div className="mt-5 grid grid-cols-2 gap-x-6 gap-y-1.5 rounded-md border border-white/10 bg-white/[0.04] p-4 text-[12px]">
@@ -551,20 +729,172 @@ export default function GameShell() {
               <span className="text-white/50">PAUSE / MUTE</span><span className="font-bold">ESC / M</span>
             </div>
 
-            <div className="mt-6 flex items-center justify-between">
+            <div className="mt-6 flex items-center justify-between gap-3">
               <div className="text-xs text-white/50">
                 BEST SCORE <span className="ml-1 text-base font-bold text-white">{best.toLocaleString()}</span>
               </div>
-              <Button
-                onClick={handleDeploy}
-                className="h-12 min-h-[44px] cursor-pointer bg-amber-400 px-10 text-base font-bold tracking-[0.25em] text-black hover:bg-amber-300"
-              >
-                DEPLOY
-              </Button>
+              <div className="flex gap-3">
+                <Button
+                  onClick={() => setScreen('mp')}
+                  variant="outline"
+                  className="h-12 min-h-[44px] cursor-pointer border-emerald-400/40 bg-transparent px-6 text-sm font-bold tracking-[0.2em] text-emerald-300 hover:bg-emerald-400/10"
+                >
+                  MULTIPLAYER
+                </Button>
+                <Button
+                  onClick={handleDeploy}
+                  className="h-12 min-h-[44px] cursor-pointer bg-amber-400 px-8 text-base font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+                >
+                  DEPLOY SOLO
+                </Button>
+              </div>
             </div>
             <div className="mt-3 text-[10px] tracking-widest text-white/35">
               DESKTOP + MOUSE REQUIRED · CLICK DEPLOY TO LOCK CURSOR
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================== MULTIPLAYER PANEL ====================== */}
+      {phase === 'menu' && screen === 'mp' && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(20,50,35,0.9),rgba(5,8,6,0.97))]">
+          <div className="w-[560px] max-w-[92vw] rounded-lg border border-emerald-400/20 bg-black/60 p-8 text-white shadow-2xl backdrop-blur">
+            <div className="text-[11px] tracking-[0.5em] text-emerald-300/90">TASK FORCE 141 // SQUAD UPLINK</div>
+            <h1 className="mt-2 text-4xl font-black tracking-[0.12em] drop-shadow-lg">
+              MULTIPLAYER <span className="text-emerald-300">DEPLOY</span>
+            </h1>
+            <p className="mt-2 text-sm leading-relaxed text-white/70">
+              Fight side by side against the AI occupation. Create a squad and share the code,
+              or enter a squad code to join your team.
+            </p>
+
+            <div className="mt-5">
+              <div className="mb-1 text-[10px] tracking-[0.3em] text-white/50">CALLSIGN</div>
+              <Input
+                value={callsign}
+                maxLength={16}
+                onChange={(e) => setCallsign(e.target.value)}
+                placeholder="Operator-001"
+                className="h-11 border-white/15 bg-white/[0.06] font-bold tracking-widest text-white"
+                aria-label="Callsign"
+              />
+            </div>
+
+            <div className="mt-5 grid gap-5 sm:grid-cols-2">
+              <div className="rounded-md border border-white/10 bg-white/[0.04] p-4">
+                <div className="text-[11px] font-bold tracking-[0.25em] text-emerald-300">CREATE SQUAD</div>
+                <p className="mt-1 text-[11px] leading-relaxed text-white/55">
+                  Generate a squad code and lead the operation. You host the battle.
+                </p>
+                <Button
+                  onClick={handleCreateSquad}
+                  disabled={mpBusy}
+                  className="mt-3 h-11 min-h-[44px] w-full cursor-pointer bg-emerald-500 font-bold tracking-[0.2em] text-black hover:bg-emerald-400 disabled:opacity-50"
+                >
+                  {mpBusy ? 'CONNECTING…' : 'CREATE'}
+                </Button>
+              </div>
+              <div className="rounded-md border border-white/10 bg-white/[0.04] p-4">
+                <div className="text-[11px] font-bold tracking-[0.25em] text-amber-300">JOIN SQUAD</div>
+                <p className="mt-1 text-[11px] leading-relaxed text-white/55">
+                  Enter the 5-character squad code from your teammate.
+                </p>
+                <Input
+                  value={joinCode}
+                  maxLength={5}
+                  onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleJoinSquad();
+                  }}
+                  placeholder="ABC12"
+                  className="mt-3 h-11 border-white/15 bg-white/[0.06] text-center text-xl font-black tracking-[0.4em] text-amber-200"
+                  aria-label="Squad code"
+                />
+                <Button
+                  onClick={handleJoinSquad}
+                  disabled={mpBusy}
+                  className="mt-2 h-11 min-h-[44px] w-full cursor-pointer bg-amber-400 font-bold tracking-[0.2em] text-black hover:bg-amber-300 disabled:opacity-50"
+                >
+                  {mpBusy ? 'CONNECTING…' : 'JOIN'}
+                </Button>
+              </div>
+            </div>
+
+            {mpError && (
+              <div className="mt-4 rounded border border-red-500/40 bg-red-950/50 px-3 py-2 text-center text-[12px] font-bold tracking-widest text-red-300">
+                {mpError}
+              </div>
+            )}
+
+            <button
+              onClick={() => {
+                setScreen('menu');
+                setMpError('');
+              }}
+              className="mt-5 cursor-pointer text-[11px] tracking-[0.3em] text-white/45 hover:text-white/80"
+            >
+              ← BACK TO MENU
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ============================ SQUAD LOBBY ============================ */}
+      {phase === 'menu' && screen === 'lobby' && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(20,50,35,0.9),rgba(5,8,6,0.97))]">
+          <div className="w-[520px] max-w-[92vw] rounded-lg border border-emerald-400/20 bg-black/60 p-8 text-center text-white shadow-2xl backdrop-blur">
+            <div className="text-[11px] tracking-[0.5em] text-emerald-300/90">SQUAD LOBBY</div>
+            <div className="mt-3 text-5xl font-black tracking-[0.35em] text-amber-300 drop-shadow-lg">
+              {roomCode}
+            </div>
+            <button
+              onClick={copyCode}
+              className="mt-2 cursor-pointer text-[10px] tracking-[0.3em] text-white/50 hover:text-white"
+            >
+              {copied ? '✓ COPIED' : 'CLICK TO COPY CODE'}
+            </button>
+
+            <div className="mx-auto mt-6 max-w-[300px] rounded-md border border-white/10 bg-white/[0.04] p-4 text-left">
+              <div className="mb-2 text-[10px] tracking-[0.3em] text-white/50">
+                OPERATORS ({lobbyPlayers.length}/4)
+              </div>
+              {lobbyPlayers.map((p) => (
+                <div key={p.id} className="flex items-center justify-between border-b border-white/5 py-1.5 text-[13px] last:border-0">
+                  <span className="font-bold tracking-wider text-white/90">
+                    {p.host ? <span className="mr-1.5 text-amber-300">★</span> : null}
+                    {p.name}
+                    {p.id === netRef.current?.id ? (
+                      <span className="ml-2 text-[10px] tracking-widest text-emerald-300">(YOU)</span>
+                    ) : null}
+                  </span>
+                  <span className="text-[10px] tracking-widest text-white/40">
+                    {p.host ? 'HOST' : 'READY'}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {isHost ? (
+              <Button
+                onClick={handleLobbyDeploy}
+                className="mt-6 h-12 min-h-[44px] w-full cursor-pointer bg-emerald-500 text-base font-bold tracking-[0.3em] text-black hover:bg-emerald-400"
+              >
+                START OPERATION
+              </Button>
+            ) : (
+              <div className="mt-6 flex items-center justify-center gap-2 text-[12px] tracking-[0.25em] text-emerald-300/90">
+                <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                WAITING FOR HOST TO START…
+              </div>
+            )}
+
+            <button
+              onClick={handleLeaveSquad}
+              className="mt-4 cursor-pointer text-[11px] tracking-[0.3em] text-white/45 hover:text-white/80"
+            >
+              ← LEAVE SQUAD
+            </button>
           </div>
         </div>
       )}
@@ -598,6 +928,11 @@ export default function GameShell() {
               />
             </div>
             <div className="mt-6 flex flex-col gap-3">
+              {hud?.mpMode && (
+                <div className="text-center text-[11px] tracking-[0.3em] text-emerald-300/80">
+                  SQUAD {hud.squadCode} · {hud.squad.length} OPERATOR{hud.squad.length === 1 ? '' : 'S'}
+                </div>
+              )}
               <Button
                 onClick={handleResume}
                 className="h-11 min-h-[44px] cursor-pointer bg-amber-400 font-bold tracking-[0.25em] text-black hover:bg-amber-300"
@@ -605,13 +940,24 @@ export default function GameShell() {
                 RESUME
               </Button>
               <div className="flex gap-3">
-                <Button
-                  variant="outline"
-                  onClick={handleRestart}
-                  className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
-                >
-                  RESTART
-                </Button>
+                {!hud?.mpMode || isHostRef.current ? (
+                  <Button
+                    variant="outline"
+                    onClick={handleRestart}
+                    className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
+                  >
+                    RESTART
+                  </Button>
+                ) : null}
+                {hud?.mpMode ? (
+                  <Button
+                    variant="outline"
+                    onClick={handleLeaveSquad}
+                    className="h-11 min-h-[44px] flex-1 cursor-pointer border-red-400/30 bg-transparent font-bold tracking-widest text-red-300 hover:bg-red-500/10"
+                  >
+                    LEAVE SQUAD
+                  </Button>
+                ) : null}
                 <Button
                   variant="outline"
                   onClick={toggleMute}
@@ -626,7 +972,30 @@ export default function GameShell() {
       )}
 
       {/* ============================== DEAD ============================== */}
-      {phase === 'dead' && (
+      {phase === 'dead' && hud?.mpMode && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(90,0,0,0.55),rgba(5,0,0,0.92))]">
+          <div className="w-[460px] max-w-[92vw] rounded-lg border border-red-500/20 bg-black/70 p-8 text-center text-white shadow-2xl">
+            <div className="text-[11px] tracking-[0.5em] text-red-400/90">K.I.A.</div>
+            <h2 className="mt-2 text-3xl font-black tracking-[0.15em] text-red-100 drop-shadow-lg">
+              YOU WERE KILLED
+            </h2>
+            <div className="mt-1 text-sm text-white/60">
+              Eliminated by <span className="font-bold text-red-300">{hud.killedBy || 'OpFor'}</span>
+            </div>
+            <div className="mt-6 flex items-center justify-center gap-3">
+              <span className="inline-block h-2.5 w-2.5 animate-pulse rounded-full bg-red-400" />
+              <span className="text-lg font-bold tracking-[0.3em] text-amber-300">
+                REDEPLOY IN {Math.max(1, Math.ceil(hud.respawnIn))}s
+              </span>
+            </div>
+            <div className="mt-4 text-[11px] tracking-[0.2em] text-white/45">
+              SCORE {hud.score.toLocaleString()} · KILLS {hud.kills} · THE OPERATION CONTINUES
+            </div>
+          </div>
+        </div>
+      )}
+
+      {phase === 'dead' && !(hud?.mpMode ?? false) && (
         <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(90,0,0,0.6),rgba(5,0,0,0.95))]">
           <div className="w-[520px] max-w-[92vw] rounded-lg border border-red-500/20 bg-black/70 p-8 text-center text-white shadow-2xl">
             <div className="text-[11px] tracking-[0.5em] text-red-400/90">K.I.A.</div>

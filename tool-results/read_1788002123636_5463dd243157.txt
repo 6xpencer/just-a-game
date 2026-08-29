@@ -1,0 +1,700 @@
+     1→'use client';
+     2→
+     3→/**
+     4→ * OPERATION SANDSTORM — React shell.
+     5→ * Mounts the three.js engine and renders a CoD MW-style HUD:
+     6→ * compass strip, minimap, kill feed, boss bar, damage indicators,
+     7→ * start / pause / death screens.
+     8→ */
+     9→import { useCallback, useEffect, useRef, useState } from 'react';
+    10→import { Button } from '@/components/ui/button';
+    11→import {
+    12→  Game,
+    13→  type DeathStats,
+    14→  type GamePhase,
+    15→  type HudSnapshot,
+    16→  type RadarDot,
+    17→} from '@/game/engine';
+    18→
+    19→interface FeedItem {
+    20→  id: number;
+    21→  text: string;
+    22→  head: boolean;
+    23→}
+    24→interface DmgMark {
+    25→  id: number;
+    26→  angle: number;
+    27→}
+    28→interface Pip {
+    29→  id: number;
+    30→  angle: number;
+    31→  big: boolean;
+    32→}
+    33→interface Msg {
+    34→  id: number;
+    35→  text: string;
+    36→  sub: string;
+    37→}
+    38→
+    39→const COMPASS_PX = 3;
+    40→const RADAR_RANGE = 50;
+    41→
+    42→let uid = 1;
+    43→const nextId = () => uid++;
+    44→
+    45→function fmtTime(t: number): string {
+    46→  const m = Math.floor(t / 60);
+    47→  const s = Math.floor(t % 60);
+    48→  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    49→}
+    50→
+    51→const COMPASS_LABELS: Record<number, string> = {
+    52→  0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW',
+    53→};
+    54→
+    55→// ------------------------------------------------------------------ compass
+    56→
+    57→function Compass({ hud, pips }: { hud: HudSnapshot; pips: Pip[] }) {
+    58→  const yaw = hud.yawDeg;
+    59→  const ticks: { deg: number; label?: string; major: boolean }[] = [];
+    60→  for (let d = 0; d < 360; d += 15) {
+    61→    ticks.push({ deg: d, label: COMPASS_LABELS[d], major: d % 45 === 0 });
+    62→  }
+    63→  return (
+    64→    <div className="relative h-12 w-[420px] max-w-[80vw] overflow-hidden">
+    65→      <div className="absolute inset-0 bg-gradient-to-r from-transparent via-black/45 to-transparent [mask-image:none]" />
+    66→      {ticks.map((t) => {
+    67→        const diff = ((t.deg - yaw + 540) % 360) - 180;
+    68→        if (Math.abs(diff) > 64) return null;
+    69→        const x = 210 + diff * COMPASS_PX;
+    70→        return (
+    71→          <div
+    72→            key={t.deg}
+    73→            className="absolute top-0 flex flex-col items-center"
+    74→            style={{ left: x, transform: 'translateX(-50%)', opacity: 1 - Math.abs(diff) / 80 }}
+    75→          >
+    76→            {t.label ? (
+    77→              <span className="text-[13px] font-bold tracking-widest text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
+    78→                {t.label}
+    79→              </span>
+    80→            ) : (
+    81→              <div className={`w-px ${t.major ? 'h-3 bg-white/80' : 'h-2 bg-white/40'}`} />
+    82→            )}
+    83→            {t.major && !t.label ? <div className="mt-0.5 h-1 w-1 rounded-full bg-white/50" /> : null}
+    84→          </div>
+    85→        );
+    86→      })}
+    87→      {pips.map((p) => {
+    88→        const diff = ((p.angle - yaw + 540) % 360) - 180;
+    89→        if (Math.abs(diff) > 64) return null;
+    90→        const x = 210 + diff * COMPASS_PX;
+    91→        return (
+    92→          <div
+    93→            key={p.id}
+    94→            className="absolute bottom-1 h-2 w-2 rounded-full"
+    95→            style={{
+    96→              left: x,
+    97→              transform: 'translateX(-50%)',
+    98→              background: p.big ? '#ff5a3c' : '#ffb03a',
+    99→              boxShadow: '0 0 6px rgba(255,90,60,0.9)',
+   100→            }}
+   101→          />
+   102→        );
+   103→      })}
+   104→      {/* center marker */}
+   105→      <div className="absolute left-1/2 top-0 h-5 w-0.5 -translate-x-1/2 bg-white shadow-[0_0_4px_rgba(0,0,0,0.8)]" />
+   106→      <div className="absolute left-1/2 top-5 h-2 w-2 -translate-x-1/2 rotate-45 border-b-2 border-r-2 border-white" />
+   107→    </div>
+   108→  );
+   109→}
+   110→
+   111→// ------------------------------------------------------------------ minimap
+   112→
+   113→function Minimap({ hud }: { hud: HudSnapshot }) {
+   114→  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+   115→
+   116→  useEffect(() => {
+   117→    const cv = canvasRef.current;
+   118→    if (!cv) return;
+   119→    const ctx = cv.getContext('2d');
+   120→    if (!ctx) return;
+   121→    const S = 150;
+   122→    const c = S / 2;
+   123→    const scale = (S / 2 - 8) / RADAR_RANGE;
+   124→    ctx.clearRect(0, 0, S, S);
+   125→
+   126→    // background
+   127→    ctx.save();
+   128→    ctx.beginPath();
+   129→    ctx.arc(c, c, c - 2, 0, Math.PI * 2);
+   130→    ctx.fillStyle = 'rgba(10,14,8,0.72)';
+   131→    ctx.fill();
+   132→    ctx.clip();
+   133→
+   134→    // grid
+   135→    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+   136→    ctx.lineWidth = 1;
+   137→    for (let g = -2; g <= 2; g++) {
+   138→      const off = g * 20 * scale;
+   139→      ctx.beginPath();
+   140→      ctx.moveTo(c + off, 0);
+   141→      ctx.lineTo(c + off, S);
+   142→      ctx.stroke();
+   143→      ctx.beginPath();
+   144→      ctx.moveTo(0, c + off);
+   145→      ctx.lineTo(S, c + off);
+   146→      ctx.stroke();
+   147→    }
+   148→
+   149→    const dotColor: Record<RadarDot['kind'], string> = {
+   150→      grunt: '#ff4d3d',
+   151→      heavy: '#ff8c1a',
+   152→      sniper: '#ff2d78',
+   153→      boss: '#ff3b1f',
+   154→      ammo: '#e8c74a',
+   155→      health: '#4fd06a',
+   156→    };
+   157→
+   158→    for (const d of hud.radar) {
+   159→      const x = c + d.dx * scale;
+   160→      const y = c + d.dz * scale;
+   161→      const isBoss = d.kind === 'boss';
+   162→      const isItem = d.kind === 'ammo' || d.kind === 'health';
+   163→      const clampedX = Math.max(6, Math.min(S - 6, x));
+   164→      const clampedY = Math.max(6, Math.min(S - 6, y));
+   165→      ctx.beginPath();
+   166→      if (isBoss) {
+   167→        ctx.arc(clampedX, clampedY, 6, 0, Math.PI * 2);
+   168→        ctx.fillStyle = dotColor[d.kind];
+   169→        ctx.fill();
+   170→        ctx.strokeStyle = '#fff';
+   171→        ctx.lineWidth = 1.5;
+   172→        ctx.stroke();
+   173→      } else if (isItem) {
+   174→        ctx.rect(clampedX - 3, clampedY - 3, 6, 6);
+   175→        ctx.fillStyle = dotColor[d.kind];
+   176→        ctx.fill();
+   177→      } else {
+   178→        ctx.arc(clampedX, clampedY, 3.2, 0, Math.PI * 2);
+   179→        ctx.fillStyle = dotColor[d.kind];
+   180→        ctx.fill();
+   181→      }
+   182→    }
+   183→
+   184→    // player arrow
+   185→    ctx.translate(c, c);
+   186→    ctx.rotate((hud.yawDeg * Math.PI) / 180);
+   187→    ctx.beginPath();
+   188→    ctx.moveTo(0, -7);
+   189→    ctx.lineTo(5, 6);
+   190→    ctx.lineTo(0, 3);
+   191→    ctx.lineTo(-5, 6);
+   192→    ctx.closePath();
+   193→    ctx.fillStyle = '#eaf6ff';
+   194→    ctx.fill();
+   195→    ctx.restore();
+   196→
+   197→    // rim
+   198→    ctx.beginPath();
+   199→    ctx.arc(c, c, c - 2, 0, Math.PI * 2);
+   200→    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+   201→    ctx.lineWidth = 1.5;
+   202→    ctx.stroke();
+   203→
+   204→    // N marker
+   205→    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+   206→    ctx.font = 'bold 10px monospace';
+   207→    ctx.textAlign = 'center';
+   208→    ctx.fillText('N', c, 10);
+   209→  }, [hud]);
+   210→
+   211→  return <canvas ref={canvasRef} width={150} height={150} className="drop-shadow-[0_2px_8px_rgba(0,0,0,0.6)]" />;
+   212→}
+   213→
+   214→// ---------------------------------------------------------------- crosshair
+   215→
+   216→function Crosshair({ hud }: { hud: HudSnapshot }) {
+   217→  if (hud.ads || hud.sprint) return null;
+   218→  const gap = Math.max(3, Math.min(40, hud.crosshairGap));
+   219→  const line = 'absolute bg-white/90 shadow-[0_0_2px_rgba(0,0,0,0.9)]';
+   220→  return (
+   221→    <div className="pointer-events-none absolute left-1/2 top-1/2 h-10 w-10 -translate-x-1/2 -translate-y-1/2">
+   222→      <div className={line} style={{ left: '50%', top: `${10 - gap}px`, width: 2, height: 8, transform: 'translateX(-50%)' }} />
+   223→      <div className={line} style={{ left: '50%', top: `${18 + gap}px`, width: 2, height: 8, transform: 'translateX(-50%)' }} />
+   224→      <div className={line} style={{ top: '50%', left: `${10 - gap}px`, height: 2, width: 8, transform: 'translateY(-50%)' }} />
+   225→      <div className={line} style={{ top: '50%', left: `${18 + gap}px`, height: 2, width: 8, transform: 'translateY(-50%)' }} />
+   226→      <div className="absolute left-1/2 top-1/2 h-[3px] w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/95 shadow-[0_0_2px_rgba(0,0,0,0.9)]" />
+   227→    </div>
+   228→  );
+   229→}
+   230→
+   231→function Hitmarker({ marker }: { marker: { id: number; head: boolean; kill: boolean } | null }) {
+   232→  if (!marker) return null;
+   233→  const color = marker.kill ? '#ff4a3d' : '#ffffff';
+   234→  const arm = (rot: number) => (
+   235→    <div
+   236→      className="absolute left-1/2 top-1/2 h-[2px] w-3.5 origin-left"
+   237→      style={{ background: color, transform: `rotate(${rot}deg) translate(6px, -1px)` }}
+   238→    />
+   239→  );
+   240→  return (
+   241→    <div key={marker.id} className="hitmarker-anim pointer-events-none absolute left-1/2 top-1/2 h-10 w-10 -translate-x-1/2 -translate-y-1/2">
+   242→      {arm(45)}
+   243→      {arm(135)}
+   244→      {arm(225)}
+   245→      {arm(315)}
+   246→    </div>
+   247→  );
+   248→}
+   249→
+   250→// ------------------------------------------------------------------- shell
+   251→
+   252→export default function GameShell() {
+   253→  const containerRef = useRef<HTMLDivElement | null>(null);
+   254→  const gameRef = useRef<Game | null>(null);
+   255→  const mountedRef = useRef(true);
+   256→
+   257→  const [phase, setPhase] = useState<GamePhase>('menu');
+   258→  const [hud, setHud] = useState<HudSnapshot | null>(null);
+   259→  const [feed, setFeed] = useState<FeedItem[]>([]);
+   260→  const [marker, setMarker] = useState<{ id: number; head: boolean; kill: boolean } | null>(null);
+   261→  const [dmgMarks, setDmgMarks] = useState<DmgMark[]>([]);
+   262→  const [pips, setPips] = useState<Pip[]>([]);
+   263→  const [msg, setMsg] = useState<Msg | null>(null);
+   264→  const [deathStats, setDeathStats] = useState<DeathStats | null>(null);
+   265→  const [best, setBest] = useState(0);
+   266→  const [sens, setSens] = useState(1);
+   267→  const [muted, setMuted] = useState(false);
+   268→
+   269→  useEffect(() => {
+   270→    mountedRef.current = true;
+   271→    const el = containerRef.current;
+   272→    if (!el) return;
+   273→
+   274→    const game = new Game(el, {
+   275→      onHud: (h) => {
+   276→        if (mountedRef.current) setHud(h);
+   277→      },
+   278→      onPhase: (p) => {
+   279→        if (mountedRef.current) setPhase(p);
+   280→      },
+   281→      onHitmarker: (head, kill) => {
+   282→        if (!mountedRef.current) return;
+   283→        const m = { id: nextId(), head, kill };
+   284→        setMarker(m);
+   285→        window.setTimeout(() => {
+   286→          if (mountedRef.current) setMarker((cur) => (cur && cur.id === m.id ? null : cur));
+   287→        }, 240);
+   288→      },
+   289→      onKillFeed: (text, head) => {
+   290→        if (!mountedRef.current) return;
+   291→        const item = { id: nextId(), text, head };
+   292→        setFeed((f) => [item, ...f].slice(0, 5));
+   293→        window.setTimeout(() => {
+   294→          if (mountedRef.current) setFeed((f) => f.filter((x) => x.id !== item.id));
+   295→        }, 5200);
+   296→      },
+   297→      onDamageFrom: (angleDeg) => {
+   298→        if (!mountedRef.current) return;
+   299→        const m = { id: nextId(), angle: angleDeg };
+   300→        setDmgMarks((cur) => [...cur.slice(-5), m]);
+   301→        window.setTimeout(() => {
+   302→          if (mountedRef.current) setDmgMarks((cur) => cur.filter((x) => x.id !== m.id));
+   303→        }, 1100);
+   304→      },
+   305→      onFirePing: (angleDeg, big) => {
+   306→        if (!mountedRef.current) return;
+   307→        const p = { id: nextId(), angle: angleDeg, big };
+   308→        setPips((cur) => [...cur.slice(-10), p]);
+   309→        window.setTimeout(() => {
+   310→          if (mountedRef.current) setPips((cur) => cur.filter((x) => x.id !== p.id));
+   311→        }, 1600);
+   312→      },
+   313→      onCenterMsg: (text, sub) => {
+   314→        if (!mountedRef.current) return;
+   315→        const m = { id: nextId(), text, sub };
+   316→        setMsg(m);
+   317→        window.setTimeout(() => {
+   318→          if (mountedRef.current) setMsg((cur) => (cur && cur.id === m.id ? null : cur));
+   319→        }, 3000);
+   320→      },
+   321→      onDeathStats: (s) => {
+   322→        if (mountedRef.current) {
+   323→          setDeathStats(s);
+   324→          setBest(s.best);
+   325→        }
+   326→      },
+   327→    });
+   328→    gameRef.current = game;
+   329→    (window as unknown as { __sandstorm?: Game }).__sandstorm = game;
+   330→    const bestTimer = window.setTimeout(() => {
+   331→      if (!mountedRef.current) return;
+   332→      try {
+   333→        setBest(Number(localStorage.getItem('sandstorm_best') ?? '0') || 0);
+   334→      } catch {
+   335→        /* ignore */
+   336→      }
+   337→    }, 0);
+   338→
+   339→    return () => {
+   340→      mountedRef.current = false;
+   341→      window.clearTimeout(bestTimer);
+   342→      delete (window as unknown as { __sandstorm?: Game }).__sandstorm;
+   343→      game.dispose();
+   344→      gameRef.current = null;
+   345→    };
+   346→  }, []);
+   347→
+   348→  useEffect(() => {
+   349→    if (gameRef.current) gameRef.current.sensitivity = sens;
+   350→  }, [sens]);
+   351→
+   352→  const handleDeploy = useCallback(() => {
+   353→    setDeathStats(null);
+   354→    gameRef.current?.startGame();
+   355→  }, []);
+   356→
+   357→  const handleResume = useCallback(() => gameRef.current?.resume(), []);
+   358→  const handleRestart = useCallback(() => {
+   359→    setDeathStats(null);
+   360→    gameRef.current?.restart();
+   361→  }, []);
+   362→
+   363→  const toggleMute = useCallback(() => {
+   364→    if (gameRef.current) setMuted(gameRef.current.toggleMute());
+   365→  }, []);
+   366→
+   367→  // prune stale pips periodically
+   368→  useEffect(() => {
+   369→    const iv = window.setInterval(() => setPips((cur) => cur.slice(-6)), 2000);
+   370→    return () => window.clearInterval(iv);
+   371→  }, []);
+   372→
+   373→  const playing = phase === 'playing';
+   374→  const hp = hud?.hp ?? 100;
+   375→
+   376→  return (
+   377→    <div className="fixed inset-0 select-none overflow-hidden bg-black font-mono">
+   378→      <div ref={containerRef} className="absolute inset-0" />
+   379→
+   380→      {/* ================================ HUD ================================ */}
+   381→      {playing && hud && (
+   382→        <div className="pointer-events-none absolute inset-0 text-white">
+   383→          {/* compass */}
+   384→          <div className="absolute left-1/2 top-3 -translate-x-1/2">
+   385→            <Compass hud={hud} pips={pips} />
+   386→            {hud.bossActive && (
+   387→              <div className="mx-auto mt-1 w-[340px] max-w-[70vw]">
+   388→                <div className="mb-0.5 flex items-center justify-between text-[10px] tracking-[0.25em] text-red-300">
+   389→                  <span>{hud.bossName}</span>
+   390→                  <span>{Math.ceil((hud.bossHp / hud.bossMaxHp) * 100)}%</span>
+   391→                </div>
+   392→                <div className="h-2 w-full overflow-hidden rounded-sm border border-red-500/50 bg-black/60">
+   393→                  <div
+   394→                    className="h-full bg-gradient-to-r from-red-700 to-red-400 transition-[width] duration-150"
+   395→                    style={{ width: `${(hud.bossHp / hud.bossMaxHp) * 100}%` }}
+   396→                  />
+   397→                </div>
+   398→              </div>
+   399→            )}
+   400→          </div>
+   401→
+   402→          {/* score panel top-left */}
+   403→          <div className="absolute left-4 top-4 rounded-sm border border-white/10 bg-black/40 px-3 py-2 backdrop-blur-[2px]">
+   404→            <div className="text-[10px] tracking-[0.3em] text-white/60">SCORE</div>
+   405→            <div className="text-2xl font-bold leading-none tracking-wider">{hud.score.toLocaleString()}</div>
+   406→            <div className="mt-1 flex gap-3 text-[11px] text-white/75">
+   407→              <span>KILLS {hud.kills}</span>
+   408→              <span>TIME {fmtTime(hud.timeAlive)}</span>
+   409→            </div>
+   410→            <div className="mt-0.5 text-[10px] tracking-[0.2em] text-amber-300/90">
+   411→              THREAT LV.{hud.threatLevel} · HOSTILES {hud.enemiesAlive}
+   412→            </div>
+   413→          </div>
+   414→
+   415→          {/* kill feed top-right */}
+   416→          <div className="absolute right-4 top-4 flex w-[300px] flex-col items-end gap-1">
+   417→            {feed.map((f) => (
+   418→              <div
+   419→                key={f.id}
+   420→                className={`rounded-sm border px-2 py-1 text-[11px] tracking-wide backdrop-blur-[2px] ${
+   421→                  f.head
+   422→                    ? 'border-amber-400/40 bg-amber-950/50 text-amber-200'
+   423→                    : 'border-white/10 bg-black/40 text-white/85'
+   424→                }`}
+   425→              >
+   426→                {f.head ? <span className="mr-1 font-bold">[HS]</span> : null}
+   427→                {f.text}
+   428→              </div>
+   429→            ))}
+   430→          </div>
+   431→
+   432→          {/* minimap + health bottom-left */}
+   433→          <div className="absolute bottom-4 left-4 flex flex-col gap-2">
+   434→            <Minimap hud={hud} />
+   435→            <div className="w-[150px]">
+   436→              <div className="mb-1 flex justify-between text-[10px] tracking-[0.25em] text-white/70">
+   437→                <span>HEALTH</span>
+   438→                <span className={hp < 35 ? 'text-red-400' : ''}>{hp}</span>
+   439→              </div>
+   440→              <div className="h-1.5 w-full overflow-hidden rounded-sm border border-white/20 bg-black/50">
+   441→                <div
+   442→                  className={`h-full transition-[width] duration-200 ${
+   443→                    hp < 35 ? 'bg-red-500' : 'bg-white/90'
+   444→                  }`}
+   445→                  style={{ width: `${hp}%` }}
+   446→                />
+   447→              </div>
+   448→            </div>
+   449→          </div>
+   450→
+   451→          {/* ammo bottom-right */}
+   452→          <div className="absolute bottom-4 right-5 text-right">
+   453→            <div className="text-[11px] tracking-[0.3em] text-white/60">M4A1 · AUTO · 5.56</div>
+   454→            <div className="flex items-end justify-end gap-2 leading-none">
+   455→              <span
+   456→                className={`text-5xl font-bold tabular-nums ${
+   457→                  hud.ammo === 0 ? 'text-red-500' : hud.lowAmmo ? 'text-amber-300' : 'text-white'
+   458→                }`}
+   459→              >
+   460→                {hud.ammo}
+   461→              </span>
+   462→              <span className="pb-1 text-2xl font-light text-white/50">|</span>
+   463→              <span className={`pb-1 text-2xl tabular-nums ${hud.reserve === 0 ? 'text-red-400' : 'text-white/80'}`}>
+   464→                {hud.reserve}
+   465→              </span>
+   466→            </div>
+   467→            {hud.reloading ? (
+   468→              <div className="ml-auto mt-1 h-1 w-36 overflow-hidden rounded-sm bg-white/20">
+   469→                <div className="h-full bg-amber-300" style={{ width: `${hud.reloadPct * 100}%` }} />
+   470→              </div>
+   471→            ) : (
+   472→              <div className="mt-1 text-[10px] tracking-[0.2em] text-white/40">
+   473→                {hud.ammo === 0 ? 'PRESS R TO RELOAD' : 'RMB FIRE · LMB AIM'}
+   474→              </div>
+   475→            )}
+   476→          </div>
+   477→
+   478→          {/* crosshair + hitmarker */}
+   479→          <Crosshair hud={hud} />
+   480→          <Hitmarker marker={marker} />
+   481→
+   482→          {/* damage vignette */}
+   483→          <div
+   484→            className="absolute inset-0 transition-opacity duration-150"
+   485→            style={{
+   486→              opacity: Math.max(hud.hurtFlash * 0.75, hud.lowHp ? 0.35 : 0),
+   487→              background:
+   488→                'radial-gradient(ellipse at center, rgba(255,0,0,0) 45%, rgba(180,0,0,0.55) 100%)',
+   489→            }}
+   490→          />
+   491→
+   492→          {/* directional damage indicators */}
+   493→          {dmgMarks.map((d) => (
+   494→            <div
+   495→              key={d.id}
+   496→              className="absolute left-1/2 top-1/2 h-[220px] w-[220px] -translate-x-1/2 -translate-y-1/2"
+   497→              style={{ transform: `translate(-50%,-50%) rotate(${d.angle}deg)` }}
+   498→            >
+   499→              <div
+   500→                className="absolute left-1/2 top-0 h-5 w-16 -translate-x-1/2 dmg-fade"
+   501→                style={{
+   502→                  background:
+   503→                    'radial-gradient(ellipse at 50% 100%, rgba(255,60,40,0.95), rgba(255,60,40,0) 70%)',
+   504→                  clipPath: 'polygon(15% 100%, 50% 0, 85% 100%)',
+   505→                }}
+   506→              />
+   507→            </div>
+   508→          ))}
+   509→
+   510→          {/* center messages */}
+   511→          {msg && (msg.text || msg.sub) && (
+   512→            <div key={msg.id} className="msg-anim absolute left-1/2 top-[24%] -translate-x-1/2 text-center">
+   513→              <div className="text-xl font-bold tracking-[0.35em] text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)]">
+   514→                {msg.text}
+   515→              </div>
+   516→              {msg.sub ? (
+   517→                <div className="mt-1 text-xs tracking-[0.2em] text-amber-200/90">{msg.sub}</div>
+   518→              ) : null}
+   519→            </div>
+   520→          )}
+   521→
+   522→          {muted && (
+   523→            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 text-[10px] tracking-[0.3em] text-white/40">
+   524→              AUDIO MUTED (M)
+   525→            </div>
+   526→          )}
+   527→        </div>
+   528→      )}
+   529→
+   530→      {/* ============================ START MENU ============================ */}
+   531→      {phase === 'menu' && (
+   532→        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(60,50,30,0.88),rgba(8,8,6,0.97))]">
+   533→          <div className="w-[560px] max-w-[92vw] rounded-lg border border-white/10 bg-black/55 p-8 text-white shadow-2xl backdrop-blur">
+   534→            <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // TRAINING SERVER</div>
+   535→            <h1 className="mt-2 text-4xl font-black tracking-[0.12em] drop-shadow-lg">
+   536→              OPERATION <span className="text-amber-300">SANDSTORM</span>
+   537→            </h1>
+   538→            <p className="mt-2 text-sm leading-relaxed text-white/70">
+   539→              Open-world desert survival. Permanent daylight. Hostile patrols respawn — sometimes.
+   540→              Random ammo drops from kills. Bosses escalate the fight, and every death introduces
+   541→              a new enemy variant. How long can you hold the zone?
+   542→            </p>
+   543→
+   544→            <div className="mt-5 grid grid-cols-2 gap-x-6 gap-y-1.5 rounded-md border border-white/10 bg-white/[0.04] p-4 text-[12px]">
+   545→              <span className="text-white/50">MOVE</span><span className="font-bold">W A S D</span>
+   546→              <span className="text-white/50">JUMP</span><span className="font-bold">SPACE</span>
+   547→              <span className="text-white/50">SPRINT / CROUCH</span><span className="font-bold">SHIFT / C</span>
+   548→              <span className="text-white/50">FIRE (FULL-AUTO)</span><span className="font-bold text-amber-300">RIGHT MOUSE</span>
+   549→              <span className="text-white/50">AIM DOWN SIGHTS</span><span className="font-bold text-amber-300">LEFT MOUSE</span>
+   550→              <span className="text-white/50">RELOAD</span><span className="font-bold">R</span>
+   551→              <span className="text-white/50">PAUSE / MUTE</span><span className="font-bold">ESC / M</span>
+   552→            </div>
+   553→
+   554→            <div className="mt-6 flex items-center justify-between">
+   555→              <div className="text-xs text-white/50">
+   556→                BEST SCORE <span className="ml-1 text-base font-bold text-white">{best.toLocaleString()}</span>
+   557→              </div>
+   558→              <Button
+   559→                onClick={handleDeploy}
+   560→                className="h-12 min-h-[44px] cursor-pointer bg-amber-400 px-10 text-base font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+   561→              >
+   562→                DEPLOY
+   563→              </Button>
+   564→            </div>
+   565→            <div className="mt-3 text-[10px] tracking-widest text-white/35">
+   566→              DESKTOP + MOUSE REQUIRED · CLICK DEPLOY TO LOCK CURSOR
+   567→            </div>
+   568→          </div>
+   569→        </div>
+   570→      )}
+   571→
+   572→      {/* ============================= PAUSED ============================= */}
+   573→      {phase === 'paused' && (
+   574→        <div className="absolute inset-0 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+   575→          <div className="w-[420px] max-w-[92vw] rounded-lg border border-white/10 bg-black/70 p-7 text-white shadow-2xl">
+   576→            <h2 className="text-center text-2xl font-bold tracking-[0.4em]">PAUSED</h2>
+   577→            {hud && (
+   578→              <div className="mt-4 grid grid-cols-3 gap-2 text-center text-xs text-white/70">
+   579→                <div><div className="text-lg font-bold text-white">{hud.score}</div>SCORE</div>
+   580→                <div><div className="text-lg font-bold text-white">{hud.kills}</div>KILLS</div>
+   581→                <div><div className="text-lg font-bold text-white">{fmtTime(hud.timeAlive)}</div>TIME</div>
+   582→              </div>
+   583→            )}
+   584→            <div className="mt-5">
+   585→              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+   586→                <span>MOUSE SENSITIVITY</span>
+   587→                <span>{sens.toFixed(2)}</span>
+   588→              </div>
+   589→              <input
+   590→                type="range"
+   591→                min={0.3}
+   592→                max={2}
+   593→                step={0.05}
+   594→                value={sens}
+   595→                onChange={(e) => setSens(Number(e.target.value))}
+   596→                className="h-2 w-full cursor-pointer accent-amber-400"
+   597→                aria-label="Mouse sensitivity"
+   598→              />
+   599→            </div>
+   600→            <div className="mt-6 flex flex-col gap-3">
+   601→              <Button
+   602→                onClick={handleResume}
+   603→                className="h-11 min-h-[44px] cursor-pointer bg-amber-400 font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+   604→              >
+   605→                RESUME
+   606→              </Button>
+   607→              <div className="flex gap-3">
+   608→                <Button
+   609→                  variant="outline"
+   610→                  onClick={handleRestart}
+   611→                  className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
+   612→                >
+   613→                  RESTART
+   614→                </Button>
+   615→                <Button
+   616→                  variant="outline"
+   617→                  onClick={toggleMute}
+   618→                  className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
+   619→                >
+   620→                  {muted ? 'UNMUTE' : 'MUTE'}
+   621→                </Button>
+   622→              </div>
+   623→            </div>
+   624→          </div>
+   625→        </div>
+   626→      )}
+   627→
+   628→      {/* ============================== DEAD ============================== */}
+   629→      {phase === 'dead' && (
+   630→        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(90,0,0,0.6),rgba(5,0,0,0.95))]">
+   631→          <div className="w-[520px] max-w-[92vw] rounded-lg border border-red-500/20 bg-black/70 p-8 text-center text-white shadow-2xl">
+   632→            <div className="text-[11px] tracking-[0.5em] text-red-400/90">K.I.A.</div>
+   633→            <h2 className="mt-2 text-4xl font-black tracking-[0.15em] text-red-100 drop-shadow-lg">
+   634→              YOU WERE KILLED
+   635→            </h2>
+   636→            <div className="mt-1 text-sm text-white/60">
+   637→              Eliminated by <span className="font-bold text-red-300">{deathStats?.killedBy ?? 'OpFor'}</span>
+   638→            </div>
+   639→
+   640→            <div className="mt-6 grid grid-cols-2 gap-3 text-left sm:grid-cols-4">
+   641→              <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+   642→                <div className="text-xl font-bold">{deathStats?.score.toLocaleString() ?? '—'}</div>
+   643→                <div className="text-[10px] tracking-[0.2em] text-white/50">SCORE</div>
+   644→              </div>
+   645→              <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+   646→                <div className="text-xl font-bold">{deathStats?.kills ?? '—'}</div>
+   647→                <div className="text-[10px] tracking-[0.2em] text-white/50">KILLS</div>
+   648→              </div>
+   649→              <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+   650→                <div className="text-xl font-bold">{deathStats ? fmtTime(deathStats.timeAlive) : '—'}</div>
+   651→                <div className="text-[10px] tracking-[0.2em] text-white/50">SURVIVED</div>
+   652→              </div>
+   653→              <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+   654→                <div className="text-xl font-bold">{deathStats?.bossKills ?? '—'}</div>
+   655→                <div className="text-[10px] tracking-[0.2em] text-white/50">BOSSES</div>
+   656→              </div>
+   657→            </div>
+   658→
+   659→            <div className="mt-3 text-xs text-amber-300/80">
+   660→              NEW HOSTILE VARIANTS HAVE BREACHED THE ZONE. BEST: {best.toLocaleString()}
+   661→            </div>
+   662→
+   663→            <Button
+   664→              onClick={handleRestart}
+   665→              className="mt-6 h-12 min-h-[44px] w-full cursor-pointer bg-red-600 px-10 text-base font-bold tracking-[0.3em] text-white hover:bg-red-500"
+   666→            >
+   667→              REDEPLOY
+   668→            </Button>
+   669→          </div>
+   670→        </div>
+   671→      )}
+   672→
+   673→      <style jsx global>{`
+   674→        .hitmarker-anim {
+   675→          animation: hm-pop 0.22s ease-out forwards;
+   676→        }
+   677→        @keyframes hm-pop {
+   678→          0% { transform: translate(-50%, -50%) scale(1.5); opacity: 0; }
+   679→          30% { opacity: 1; }
+   680→          100% { transform: translate(-50%, -50%) scale(0.9); opacity: 0; }
+   681→        }
+   682→        .msg-anim {
+   683→          animation: msg-in 0.35s ease-out;
+   684→        }
+   685→        @keyframes msg-in {
+   686→          from { transform: translate(-50%, 8px); opacity: 0; }
+   687→          to { transform: translate(-50%, 0); opacity: 1; }
+   688→        }
+   689→        .dmg-fade {
+   690→          animation: dmg-out 1.1s ease-out forwards;
+   691→        }
+   692→        @keyframes dmg-out {
+   693→          from { opacity: 0.95; }
+   694→          to { opacity: 0; }
+   695→        }
+   696→      `}</style>
+   697→    </div>
+   698→  );
+   699→}
+   700→

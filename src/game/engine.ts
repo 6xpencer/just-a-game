@@ -18,10 +18,18 @@ import {
   ImpactFX,
   MuzzleLights,
   Pickup,
+  RemoteBoss,
+  RemoteEnemy,
+  RemotePlayer,
   TracerPool,
   type BossKind,
+  type CombatTarget,
+  type NetEnemySnap,
+  type NetShot,
+  type NetPlayerState,
   type PickupKind,
 } from './entities';
+import { NetClient, type NetDieMsg, type NetHitReport, type NetShotMsg } from './net';
 import { SoundEngine } from './audio';
 
 export type GamePhase = 'menu' | 'playing' | 'paused' | 'dead';
@@ -29,7 +37,14 @@ export type GamePhase = 'menu' | 'playing' | 'paused' | 'dead';
 export interface RadarDot {
   dx: number; // east offset meters
   dz: number; // south offset meters (z+)
-  kind: EnemyKind | 'boss' | 'ammo' | 'health';
+  kind: EnemyKind | 'boss' | 'ammo' | 'health' | 'ally';
+}
+
+export interface SquadMember {
+  name: string;
+  hp: number;
+  kills: number;
+  host: boolean;
 }
 
 export interface HudSnapshot {
@@ -56,6 +71,13 @@ export interface HudSnapshot {
   hurtFlash: number; // 0..1 recent damage vignette
   lowHp: boolean;
   muted: boolean;
+  // multiplayer
+  mpMode: boolean;
+  squadCode: string;
+  squad: SquadMember[];
+  respawnIn: number; // seconds until MP redeploy (-1 = off)
+  locked: boolean; // pointer lock captured
+  killedBy: string;
 }
 
 export interface DeathStats {
@@ -143,6 +165,20 @@ export class Game {
   private respawnQueue: SpawnQueueItem[] = [];
   private killedBy = 'OpFor';
   private best = 0;
+
+  // multiplayer (host-authoritative co-op)
+  private net: NetClient | null = null;
+  private netMode: 'off' | 'host' | 'client' = 'off';
+  private meId = 'self';
+  private squadCode = '';
+  private netIdSeq = 1;
+  private pickupSeq = 1;
+  private pendingShots: NetShot[] = [];
+  private netAccum = 0;
+  private stateAccum = 0;
+  private remotePlayers = new Map<string, RemotePlayer>();
+  private remoteEnemyMap = new Map<number, RemoteEnemy>();
+  private respawnT = -1;
 
   // input
   private keys = new Set<string>();
@@ -238,6 +274,11 @@ export class Game {
   };
 
   private onMouseDown = (e: MouseEvent) => {
+    // click-to-recapture the mouse (e.g. right after an MP deploy)
+    if (this.phase === 'playing' && !this.isLocked()) {
+      this.requestLock();
+      return;
+    }
     if (this.phase !== 'playing' || !this.isLocked()) return;
     if (e.button === 0) this.adsHeld = true; // LEFT = aim
     if (e.button === 2) this.fireHeld = true; // RIGHT = fire
@@ -262,13 +303,15 @@ export class Game {
   private onContext = (e: Event) => e.preventDefault();
 
   private onPointerLockChange = () => {
-    if (!this.isLocked() && this.phase === 'playing') {
+    // the MP host must keep simulating the world for every squad member,
+    // so only solo players / clients hard-pause on pointer-lock loss
+    if (!this.isLocked() && this.phase === 'playing' && this.netMode !== 'host') {
       this.setPhase('paused');
     }
   };
 
   private onWindowBlur = () => {
-    if (this.phase === 'playing') this.setPhase('paused');
+    if (this.phase === 'playing' && this.netMode !== 'host') this.setPhase('paused');
   };
 
   private onResizeEvt = () => this.onResize();
@@ -297,6 +340,60 @@ export class Game {
     this.resetRun();
     this.requestLock();
     this.setPhase('playing');
+  }
+
+  /** Join a squad operation. Called when the room host starts the match. */
+  startMultiplayer(net: NetClient, role: 'host' | 'client') {
+    this.net = net;
+    this.netMode = role;
+    this.meId = net.id;
+    this.squadCode = net.code;
+    net.bindEngine({
+      onPlayersState: (l) => this.onNetPlayersState(l),
+      onSnap: (l) => this.onNetSnap(l),
+      onShots: (l) => this.onNetShots(l),
+      onDie: (m) => this.onNetDie(m),
+      onPkSpawn: (m) => this.onNetPkSpawn(m),
+      onPkGone: (pid) => this.onNetPkGone(pid),
+      onHitReport: (m) => this.onNetHitReport(m),
+      onTakeReq: (m) => this.onNetTakeReq(m),
+      onFeed: (text, head) => this.events.onKillFeed(text, head),
+      onPlayerShot: (m) => this.onNetPlayerShot(m),
+      onHostLeft: () => this.onNetHostLeft(),
+      onRestart: () => {
+        if (this.phase !== 'menu') this.restart();
+      },
+    });
+    this.sfx.init();
+    this.sfx.deploy();
+    this.resetRun();
+    this.requestLock();
+    this.setPhase('playing');
+    this.events.onCenterMsg('SQUAD DEPLOYED', `Squad ${net.code} — eliminate all hostiles`);
+  }
+
+  /** Leave the squad and fall back to the main menu. */
+  leaveToMenu() {
+    if (this.net) {
+      this.net.disconnect();
+      this.net = null;
+    }
+    this.netMode = 'off';
+    this.meId = 'self';
+    this.squadCode = '';
+    this.respawnT = -1;
+    this.pendingShots.length = 0;
+    for (const rp of this.remotePlayers.values()) {
+      this.world.scene.remove(rp.group);
+      rp.dispose();
+    }
+    this.remotePlayers.clear();
+    this.clearEntities();
+    this.hp = 100;
+    this.pos.set(0, 0, 96);
+    this.vel.set(0, 0, 0);
+    if (document.pointerLockElement) document.exitPointerLock();
+    this.setPhase('menu');
   }
 
   resume() {
@@ -328,11 +425,13 @@ export class Game {
 
   /** Debug/verification probe. */
   debug() {
-    return {
+    const out = {
       pos: [Number(this.pos.x.toFixed(2)), Number(this.pos.y.toFixed(2)), Number(this.pos.z.toFixed(2))],
       yawDeg: Math.round((((-this.yaw * 180) / Math.PI) % 360 + 360) % 360),
       hp: Math.round(this.hp),
       phase: this.phase,
+      netMode: this.netMode,
+      squad: this.squadCode,
       enemies: this.enemies.filter((e) => e.isAlive).length,
       boss: this.boss?.kind ?? null,
       score: this.score,
@@ -340,6 +439,17 @@ export class Game {
       ammo: this.weapon.ammo,
       reserve: this.weapon.reserve,
     };
+    const nearest = this.enemies
+      .filter((e) => e.isAlive)
+      .sort((a, b) => a.position.distanceToSquared(this.pos) - b.position.distanceToSquared(this.pos))[0];
+    out.nearestEnemy = nearest
+      ? {
+          dist: Number(nearest.position.distanceTo(this.pos).toFixed(1)),
+          pos: [Number(nearest.position.x.toFixed(1)), Number(nearest.position.z.toFixed(1))],
+          ...nearest.probe(),
+        }
+      : null;
+    return out;
   }
 
   /** QA helper: spawn a pinned, alerted grunt directly ahead for combat verification. */
@@ -349,6 +459,7 @@ export class Game {
     const flat = new THREE.Vector3(fwd.x, 0, fwd.z).normalize();
     const p = this.pos.clone().addScaledVector(flat, 9);
     const e = new Enemy('grunt', p); // exact placement, no spawn jitter
+    e.netId = this.netIdSeq++;
     this.enemies.push(e);
     this.world.scene.add(e.group);
     e.pinned = true;
@@ -361,13 +472,14 @@ export class Game {
     this.events.onPhase(p);
   }
 
-  private resetRun() {
-    // clear entities
+  /** Remove all world entities (enemies, boss, pickups, queues, fx). */
+  private clearEntities() {
     for (const e of this.enemies) {
       this.world.scene.remove(e.group);
       e.dispose();
     }
     this.enemies.length = 0;
+    this.remoteEnemyMap.clear();
     if (this.boss) {
       this.world.scene.remove(this.boss.group);
       this.boss.dispose();
@@ -381,6 +493,10 @@ export class Game {
     this.respawnQueue.length = 0;
     this.tracers.reset();
     this.impacts.reset();
+  }
+
+  private resetRun() {
+    this.clearEntities();
 
     // player
     this.pos.set(0, 0, 96);
@@ -403,9 +519,12 @@ export class Game {
     this.bossTimer = 70;
     this.bossBanner = false;
     this.pityDrop = false;
+    this.pendingShots.length = 0;
+    this.respawnT = -1;
 
     this.weapon.reset(true);
-    this.spawnInitialEnemies();
+    // the host (or solo player) owns the enemy simulation
+    if (this.netMode !== 'client') this.spawnInitialEnemies();
     this.events.onCenterMsg('OPERATION SANDSTORM', 'Eliminate all hostiles. Boss inbound soon.');
   }
 
@@ -439,6 +558,7 @@ export class Game {
       p = far[Math.floor(Math.random() * far.length)] ?? this.world.spawnPoints[0];
     }
     const e = new Enemy(kind, p.clone().add(new THREE.Vector3((Math.random() - 0.5) * 6, 0, (Math.random() - 0.5) * 6)));
+    e.netId = this.netIdSeq++;
     this.enemies.push(e);
     this.world.scene.add(e.group);
     return e;
@@ -450,6 +570,7 @@ export class Game {
     const far = this.world.spawnPoints.filter((s) => s.distanceTo(this.pos) > 45);
     const p = far[Math.floor(Math.random() * far.length)] ?? this.world.spawnPoints[0];
     this.boss = new Boss(kind, level, p);
+    this.boss.netId = this.netIdSeq++;
     this.world.scene.add(this.boss.group);
     this.impacts.bossDust(p);
     this.sfx.bossSpawnRoar();
@@ -497,6 +618,7 @@ export class Game {
 
     const origin = new THREE.Vector3();
     this.camera.getWorldPosition(origin);
+    if (this.netMode !== 'off') this.net?.sendFire(origin.x, origin.y, origin.z);
     const MAXD = 220;
 
     // find nearest hit: world / enemies / boss
@@ -538,7 +660,13 @@ export class Game {
       this.impacts.blood(endPoint);
       const baseDmg = 34;
       const dmg = hitHead ? baseDmg * 2 : baseDmg;
-      if (hitEnemy) {
+      if (this.netMode === 'client') {
+        // authority lives on the host — report the hit and show feedback
+        const id = hitEnemy ? hitEnemy.netId : this.boss?.netId ?? 0;
+        this.net?.sendHit(id, dmg, hitHead, !hitEnemy);
+        this.sfx.hitmarker(false, hitHead);
+        this.events.onHitmarker(hitHead, false);
+      } else if (hitEnemy) {
         const killed = hitEnemy.takeDamage(dmg, hitHead);
         this.sfx.hitmarker(killed, hitHead);
         this.events.onHitmarker(hitHead, killed);
@@ -551,52 +679,92 @@ export class Game {
       }
     }
 
-    // gunfire alerts nearby enemies
-    for (const e of this.enemies) {
-      if (e.isAlive && e.position.distanceTo(this.pos) < 42) e.alert();
+    // gunfire alerts nearby enemies (host / solo only — clients own no AI)
+    if (this.netMode !== 'client') {
+      for (const e of this.enemies) {
+        if (e.isAlive && e.position.distanceTo(this.pos) < 42) e.alert();
+      }
     }
   }
 
-  private onEnemyKilled(e: Enemy, head: boolean) {
-    this.kills++;
-    this.score += e.stats.score + (head ? 50 : 0);
-    const dist = e.position.distanceTo(this.pos);
-    this.sfx.enemyDeath(dist);
-    this.events.onKillFeed(`${e.kindName()} eliminated${head ? ' — HEADSHOT' : ''}`, head);
-    this.rollDrops(e.position, e.stats.ammoDrop, e.stats.healthDrop);
+  private onEnemyKilled(e: Enemy, head: boolean, killerId?: string, killerName?: string) {
+    const kid = killerId ?? this.meId;
+    const kname = killerName ?? 'YOU';
+    if (kid === this.meId) {
+      this.kills++;
+      this.score += e.stats.score + (head ? 50 : 0);
+      this.sfx.enemyDeath(e.position.distanceTo(this.pos));
+      this.events.onKillFeed(`${e.kindName()} eliminated${head ? ' — HEADSHOT' : ''}`, head);
+    } else {
+      this.events.onKillFeed(`${kname} eliminated ${e.kindName()}`, head);
+    }
 
-    // respawn — but NOT always (55% chance)
-    const aliveCount = this.enemies.filter((x) => x.isAlive).length;
-    if (Math.random() < 0.55 && aliveCount - 1 + this.respawnQueue.length < this.enemyCap) {
-      this.respawnQueue.push({ t: 4 + Math.random() * 4, kind: this.pickKind() });
+    // the host owns drops, respawn scheduling and relays
+    if (this.netMode !== 'client') {
+      if (this.netMode === 'host') {
+        this.net?.sendDie({
+          i: e.netId,
+          k: kid,
+          kn: kname,
+          h: head,
+          sc: e.stats.score,
+          n: e.kindName(),
+          boss: false,
+        });
+      }
+      this.rollDrops(e.position, e.stats.ammoDrop, e.stats.healthDrop);
+
+      // respawn — but NOT always (55% chance)
+      const aliveCount = this.enemies.filter((x) => x.isAlive).length;
+      if (Math.random() < 0.55 && aliveCount - 1 + this.respawnQueue.length < this.enemyCap) {
+        this.respawnQueue.push({ t: 4 + Math.random() * 4, kind: this.pickKind() });
+      }
     }
   }
 
-  private onBossKilled() {
+  private onBossKilled(killerId?: string, killerName?: string) {
     if (!this.boss) return;
     const boss = this.boss;
-    this.kills++;
+    const kid = killerId ?? this.meId;
+    const kname = killerName ?? 'YOU';
+    const pts = boss.profile.score + (boss.level - 1) * 250;
+    if (kid === this.meId) {
+      this.kills++;
+      this.score += pts;
+    }
     this.bossKills++;
-    this.score += boss.profile.score + (boss.level - 1) * 250;
     this.sfx.bossDeath();
     this.impacts.bossDust(boss.position);
     this.events.onKillFeed(`${boss.kind} (Lv.${boss.level}) ELIMINATED`, false);
-    this.events.onCenterMsg('BOSS ELIMINATED', `+${boss.profile.score + (boss.level - 1) * 250} PTS`);
+    this.events.onCenterMsg('BOSS ELIMINATED', `+${pts} PTS`);
 
-    // boss always drops supplies
-    this.rollDrops(boss.position, 1, 1);
+    if (this.netMode !== 'client') {
+      if (this.netMode === 'host') {
+        this.net?.sendDie({
+          i: boss.netId,
+          k: kid,
+          kn: kname,
+          h: false,
+          sc: pts,
+          n: `${boss.kind} LV.${boss.level}`,
+          boss: true,
+        });
+      }
+      // boss always drops supplies
+      this.rollDrops(boss.position, 1, 1);
 
-    // boss death => another kind of enemy joins the fight
-    const unlocked = this.unlockNextThreat();
-    if (unlocked) {
-      const name = unlocked === 'heavy' ? 'JUGGERNAUT HEAVIES' : 'OPFOR MARKSMEN';
-      this.events.onCenterMsg('NEW HOSTILE VARIANT DETECTED', `${name} are joining the battlefield`);
-      for (let i = 0; i < 2; i++) this.spawnEnemy(unlocked);
+      // boss death => another kind of enemy joins the fight
+      const unlocked = this.unlockNextThreat();
+      if (unlocked) {
+        const name = unlocked === 'heavy' ? 'JUGGERNAUT HEAVIES' : 'OPFOR MARKSMEN';
+        this.events.onCenterMsg('NEW HOSTILE VARIANT DETECTED', `${name} are joining the battlefield`);
+        for (let i = 0; i < 2; i++) this.spawnEnemy(unlocked);
+      }
+      this.bossTimer = 34;
+      this.bossBanner = false;
     }
-    this.boss = null;
-    this.bossTimer = 34;
-    this.bossBanner = false;
-    void boss;
+    // this.boss stays referenced so the death animation plays;
+    // the update loop clears it once removeMe flips.
   }
 
   private rollDrops(pos: THREE.Vector3, ammoChance: number, healthChance: number) {
@@ -614,8 +782,12 @@ export class Game {
       kind,
       at.clone().add(new THREE.Vector3((Math.random() - 0.5) * 1.2, 0, (Math.random() - 0.5) * 1.2))
     );
+    p.pid = `pk${this.pickupSeq++}`;
     this.pickups.push(p);
     this.world.scene.add(p.group);
+    if (this.netMode === 'host') {
+      this.net?.sendPkSpawn({ pid: p.pid, kind, x: p.group.position.x, z: p.group.position.z });
+    }
   }
 
   // ------------------------------------------------------------ player logic
@@ -641,31 +813,322 @@ export class Game {
 
   private die() {
     this.deathCount++;
-    // dying unlocks the next variant too — new kind of enemy after each death
-    this.unlockNextThreat();
+    this.fireHeld = false;
+    this.adsHeld = false;
     this.sfx.bossDeath();
     this.setPhase('dead');
     this.deathT = 0;
     if (document.pointerLockElement) document.exitPointerLock();
-    if (this.score > this.best) {
-      this.best = this.score;
-      try {
-        localStorage.setItem('sandstorm_best', String(this.best));
-      } catch {
-        /* ignore */
+
+    if (this.netMode === 'off') {
+      // dying unlocks the next variant too — new kind of enemy after each death
+      this.unlockNextThreat();
+      if (this.score > this.best) {
+        this.best = this.score;
+        try {
+          localStorage.setItem('sandstorm_best', String(this.best));
+        } catch {
+          /* ignore */
+        }
+      }
+      const stats: DeathStats = {
+        score: this.score,
+        kills: this.kills,
+        timeAlive: this.timeAlive,
+        best: this.best,
+        killedBy: this.killedBy,
+        bossKills: this.bossKills,
+      };
+      window.setTimeout(() => {
+        if (!this.disposed) this.events.onDeathStats(stats);
+      }, 1100);
+    } else {
+      // co-op: auto redeploy, the operation continues
+      this.net?.sendDied(this.killedBy);
+      this.respawnT = 4;
+    }
+  }
+
+  private mpRespawn() {
+    this.respawnT = -1;
+    this.hp = 100;
+    this.pos.set(0, 0, 96);
+    this.vel.set(0, 0, 0);
+    this.lastDamageT = -99;
+    this.weapon.reset(false);
+    this.net?.sendRespawn(this.pos.x, this.pos.z);
+    this.setPhase('playing');
+    this.requestLock();
+    this.events.onCenterMsg('REDEPLOYED', 'Back in the fight');
+  }
+
+  // ------------------------------------------------- multiplayer internals
+
+  /** Route AI damage to the right combatant. */
+  private damageTarget(id: string, dmg: number, fromPos: THREE.Vector3, killer: string) {
+    if (id === this.meId) {
+      this.applyDamage(dmg, fromPos, killer);
+    }
+    // damage to squad mates travels via the shots relay (host) — their own
+    // client applies it on arrival. Clients never run AI so no other case.
+  }
+
+  private buildTargets(): CombatTarget[] {
+    const chest = new THREE.Vector3(this.pos.x, this.pos.y + this.eyeH - 0.25, this.pos.z);
+    const targets: CombatTarget[] = [
+      { id: this.meId, name: 'YOU', pos: chest, alive: this.hp > 0 },
+    ];
+    for (const rp of this.remotePlayers.values()) {
+      if (!rp.alive) continue;
+      targets.push({
+        id: rp.id,
+        name: rp.name,
+        pos: rp.group.position.clone().setY(rp.group.position.y + 1.2),
+        alive: true,
+      });
+    }
+    return targets;
+  }
+
+  private sendNetState() {
+    if (!this.net) return;
+    this.net.sendState({
+      x: +this.pos.x.toFixed(2),
+      y: +this.pos.y.toFixed(2),
+      z: +this.pos.z.toFixed(2),
+      ry: +this.yaw.toFixed(3),
+      hp: Math.round(Math.max(0, this.hp)),
+      alive: this.hp > 0,
+      kills: this.kills,
+    });
+  }
+
+  private sendNetSnap() {
+    if (this.netMode !== 'host' || !this.net) return;
+    const list: NetEnemySnap[] = this.enemies.map((e) => ({
+      i: e.netId,
+      k: e.kind,
+      x: +e.position.x.toFixed(2),
+      y: 0,
+      z: +e.position.z.toFixed(2),
+      ry: +e.group.rotation.y.toFixed(3),
+      st: e.aiState(),
+      hp: Math.max(0, Math.round(e.hp)),
+    }));
+    if (this.boss) {
+      list.push({
+        i: this.boss.netId,
+        k: 'grunt',
+        boss: 1,
+        bk: this.boss.kind,
+        bl: this.boss.level,
+        x: +this.boss.position.x.toFixed(2),
+        y: 0,
+        z: +this.boss.position.z.toFixed(2),
+        ry: +this.boss.group.rotation.y.toFixed(3),
+        st: this.boss.aiState(),
+        hp: Math.max(0, Math.round(this.boss.hp)),
+        hpM: this.boss.maxHp,
+      });
+    }
+    this.net.sendSnap(list);
+    if (this.pendingShots.length) {
+      this.net.sendShots(this.pendingShots);
+      this.pendingShots.length = 0;
+    }
+  }
+
+  private onNetPlayersState(list: NetPlayerState[]) {
+    if (this.netMode === 'off') return;
+    const seen = new Set<string>();
+    for (const s of list) {
+      if (!s || s.id === this.meId) continue;
+      seen.add(s.id);
+      let rp = this.remotePlayers.get(s.id);
+      if (!rp) {
+        rp = new RemotePlayer(s.id, s.n || 'Operator', !!s.host, new THREE.Vector3(s.x, s.y, s.z));
+        this.remotePlayers.set(s.id, rp);
+        this.world.scene.add(rp.group);
+      }
+      rp.applyState(s);
+    }
+    for (const [id, rp] of this.remotePlayers) {
+      if (!seen.has(id)) {
+        this.world.scene.remove(rp.group);
+        rp.dispose();
+        this.remotePlayers.delete(id);
       }
     }
-    const stats: DeathStats = {
-      score: this.score,
-      kills: this.kills,
-      timeAlive: this.timeAlive,
-      best: this.best,
-      killedBy: this.killedBy,
-      bossKills: this.bossKills,
-    };
-    window.setTimeout(() => {
-      if (!this.disposed) this.events.onDeathStats(stats);
-    }, 1100);
+  }
+
+  private onNetSnap(list: NetEnemySnap[]) {
+    if (this.netMode !== 'client') return;
+    const seen = new Set<number>();
+    let bossSeen = false;
+    for (const s of list) {
+      if (!s) continue;
+      if (s.boss) {
+        bossSeen = true;
+        if (!this.boss || !(this.boss instanceof RemoteBoss)) {
+          if (this.boss) {
+            this.world.scene.remove(this.boss.group);
+            this.boss.dispose();
+          }
+          this.boss = new RemoteBoss(
+            (s.bk as BossKind) ?? 'JUGGERNAUT',
+            s.bl ?? 1,
+            new THREE.Vector3(s.x, 0, s.z)
+          );
+          this.world.scene.add(this.boss.group);
+        }
+        (this.boss as RemoteBoss).applySnap(s);
+        continue;
+      }
+      seen.add(s.i);
+      let re = this.remoteEnemyMap.get(s.i);
+      if (!re) {
+        re = new RemoteEnemy(s.k, new THREE.Vector3(s.x, s.y ?? 0, s.z));
+        this.remoteEnemyMap.set(s.i, re);
+        this.enemies.push(re);
+        this.world.scene.add(re.group);
+      }
+      re.applySnap(s);
+    }
+    for (let i = this.enemies.length - 1; i >= 0; i--) {
+      const e = this.enemies[i];
+      if (!(e instanceof RemoteEnemy)) continue;
+      if (e.netId !== 0 && !seen.has(e.netId)) {
+        this.remoteEnemyMap.delete(e.netId);
+        this.world.scene.remove(e.group);
+        e.dispose();
+        this.enemies.splice(i, 1);
+      }
+    }
+    if (!bossSeen && this.boss instanceof RemoteBoss) {
+      this.world.scene.remove(this.boss.group);
+      this.boss.dispose();
+      this.boss = null;
+    }
+  }
+
+  private onNetShots(list: NetShotMsg[]) {
+    if (this.netMode !== 'client') return;
+    for (const s of list) {
+      if (!s) continue;
+      const from = new THREE.Vector3(s.x, s.y, s.z);
+      const to = new THREE.Vector3(s.tx, s.ty, s.tz);
+      this.tracers.spawn(from, to, s.sn);
+      this.muzzles.flash(from, 18);
+      const dist = from.distanceTo(this.pos);
+      this.sfx.enemyShot(dist, s.sn === 'sniper');
+      if (s.t === this.meId) {
+        const ang = (Math.atan2(this.pos.x - from.x, this.pos.z - from.z) * 180) / Math.PI;
+        this.events.onFirePing(ang, s.sn === 'sniper');
+        this.applyDamage(s.d, from.clone(), s.k);
+      }
+    }
+  }
+
+  private onNetDie(m: NetDieMsg) {
+    if (this.netMode !== 'client') return;
+    if (m.boss) {
+      this.bossKills++;
+      if (m.k === this.meId) {
+        this.kills++;
+        this.score += m.sc;
+      }
+      this.events.onKillFeed(`${m.kn} eliminated ${m.n}`, false);
+      this.events.onCenterMsg('BOSS ELIMINATED', `+${m.sc} PTS`);
+      this.sfx.bossDeath();
+      if (this.boss instanceof RemoteBoss && this.boss.netId === m.i) {
+        this.boss.applySnap({
+          i: m.i,
+          k: 'grunt',
+          x: this.boss.position.x,
+          y: 0,
+          z: this.boss.position.z,
+          ry: 0,
+          st: 'dead',
+          hp: 0,
+        });
+      }
+      return;
+    }
+    const re = this.remoteEnemyMap.get(m.i);
+    if (re && !re.dead) {
+      re.applySnap({
+        i: m.i,
+        k: re.kind,
+        x: re.position.x,
+        y: 0,
+        z: re.position.z,
+        ry: 0,
+        st: 'dead',
+        hp: 0,
+      });
+    }
+    if (m.k === this.meId) {
+      this.kills++;
+      this.score += m.sc + (m.h ? 50 : 0);
+      this.events.onKillFeed(`${m.n} eliminated${m.h ? ' — HEADSHOT' : ''}`, m.h);
+      if (re) this.sfx.enemyDeath(re.position.distanceTo(this.pos));
+    } else {
+      this.events.onKillFeed(`${m.kn} eliminated ${m.n}`, m.h);
+    }
+  }
+
+  private onNetPkSpawn(m: { pid: string; kind: PickupKind; x: number; z: number }) {
+    if (this.netMode !== 'client') return;
+    if (this.pickups.some((p) => p.pid === m.pid)) return;
+    const p = new Pickup(m.kind, new THREE.Vector3(m.x, 0, m.z));
+    p.pid = m.pid;
+    this.pickups.push(p);
+    this.world.scene.add(p.group);
+  }
+
+  private onNetPkGone(pid: string) {
+    if (this.netMode !== 'client') return;
+    const idx = this.pickups.findIndex((p) => p.pid === pid);
+    if (idx >= 0) {
+      const p = this.pickups[idx];
+      this.world.scene.remove(p.group);
+      p.dispose();
+      this.pickups.splice(idx, 1);
+    }
+  }
+
+  private onNetHitReport(m: NetHitReport) {
+    if (this.netMode !== 'host') return;
+    const e = this.enemies.find((x) => x.netId === m.i && x.isAlive);
+    if (e) {
+      const killed = e.takeDamage(m.d, m.h);
+      if (killed) this.onEnemyKilled(e, m.h, m.by, m.byName);
+      return;
+    }
+    if (this.boss && this.boss.isAlive && this.boss.netId === m.i) {
+      const killed = this.boss.takeDamage(m.d, m.h);
+      if (killed) this.onBossKilled(m.by, m.byName);
+    }
+  }
+
+  private onNetTakeReq(m: { pid: string; by: string }) {
+    if (this.netMode !== 'host') return;
+    const p = this.pickups.find((x) => x.pid === m.pid);
+    if (p) {
+      p.removeMe = true; // the removal block broadcasts pk:gone to everyone
+    }
+  }
+
+  private onNetPlayerShot(m: { x: number; y: number; z: number }) {
+    if (this.netMode === 'off' || this.phase !== 'playing') return;
+    const d = Math.hypot(m.x - this.pos.x, m.z - this.pos.z);
+    if (d < 70) this.sfx.enemyShot(d, false);
+  }
+
+  private onNetHostLeft() {
+    if (this.disposed) return;
+    this.events.onCenterMsg('SQUAD DISBANDED', 'The host has left the operation');
+    this.leaveToMenu();
   }
 
   private updatePlayer(dt: number) {
@@ -796,6 +1259,9 @@ export class Game {
 
   private update(dt: number) {
     this.time += dt;
+    // in co-op the host keeps simulating enemies while dead (until redeploy)
+    const simActive =
+      this.phase === 'playing' || (this.phase === 'dead' && this.netMode !== 'off');
 
     if (this.phase === 'playing') {
       this.timeAlive += dt;
@@ -817,17 +1283,37 @@ export class Game {
       this.reloadQueued = false;
       this.lookDX = 0;
       this.lookDY = 0;
+    } else if (this.phase === 'dead') {
+      // death cam: slump to the ground
+      this.deathT += dt;
+      const p = Math.min(1, this.deathT / 1.1);
+      const e = 1 - Math.pow(1 - p, 3);
+      this.yawObj.position.set(this.pos.x, this.pos.y + THREE.MathUtils.lerp(this.eyeH, 0.5, e), this.pos.z);
+      this.yawObj.rotation.y = this.yaw;
+      this.pitchObj.rotation.x = this.pitch + e * 0.35;
+      this.camera.rotation.z = e * 0.5;
 
-      // entities
+      // co-op auto redeploy
+      if (this.netMode !== 'off' && this.respawnT > 0) {
+        this.respawnT -= dt;
+        if (this.respawnT <= 0) this.mpRespawn();
+      }
+    }
+
+    if (simActive) {
+      const targets = this.buildTargets();
       const ctx: CombatCtx = {
-        playerPos: this.tmpV2.set(this.pos.x, this.pos.y + this.eyeH - 0.25, this.pos.z),
-        playerAlive: true,
+        targets,
+        playerPos: targets[0].pos,
+        playerAlive: this.hp > 0,
         world: this.world,
         sfx: this.sfx,
         spawnTracer: (from, to, variant) => this.tracers.spawn(from, to, variant),
         muzzleFlash: (p) => this.muzzles.flash(p, 22),
-        damagePlayer: (dmg, fromPos, killer) => this.applyDamage(dmg, fromPos, killer),
+        damageTarget: (id, dmg, fromPos, killer) => this.damageTarget(id, dmg, fromPos, killer),
         firePing: (ang, big) => this.events.onFirePing(ang, big),
+        recordShot:
+          this.netMode === 'host' ? (s) => this.pendingShots.push(s) : undefined,
         time: this.time,
       };
 
@@ -865,12 +1351,15 @@ export class Game {
         }
       }
 
+      // squad mate models
+      for (const rp of this.remotePlayers.values()) rp.update(dt);
+
       // pickups
       for (let i = this.pickups.length - 1; i >= 0; i--) {
         const p = this.pickups[i];
         p.update(dt);
         const dxz = Math.hypot(p.pos.x - this.pos.x, p.pos.z - this.pos.z);
-        if (dxz < 1.7 && this.onGroundish()) {
+        if (dxz < 1.7 && this.onGroundish() && this.phase === 'playing' && this.hp > 0) {
           if (p.kind === 'ammo') {
             this.weapon.addReserve(90);
             this.sfx.pickup('ammo');
@@ -882,36 +1371,57 @@ export class Game {
             this.events.onCenterMsg('MEDKIT', '+35 health');
           }
           p.removeMe = true;
+          if (this.netMode === 'client') this.net?.sendTake(p.pid);
         }
         if (p.removeMe) {
+          if (this.netMode === 'host') this.net?.sendPkGone(p.pid);
           this.world.scene.remove(p.group);
           p.dispose();
           this.pickups.splice(i, 1);
         }
       }
 
-      // respawn queue
-      for (let i = this.respawnQueue.length - 1; i >= 0; i--) {
-        const q = this.respawnQueue[i];
-        q.t -= dt;
-        if (q.t <= 0) {
-          this.respawnQueue.splice(i, 1);
-          const alive = this.enemies.filter((x) => x.isAlive).length;
-          if (alive < this.enemyCap) this.spawnEnemy(q.kind);
+      // host/solo own the wave logic
+      if (this.netMode !== 'client') {
+        // respawn queue
+        for (let i = this.respawnQueue.length - 1; i >= 0; i--) {
+          const q = this.respawnQueue[i];
+          q.t -= dt;
+          if (q.t <= 0) {
+            this.respawnQueue.splice(i, 1);
+            const alive = this.enemies.filter((x) => x.isAlive).length;
+            if (alive < this.enemyCap) this.spawnEnemy(q.kind);
+          }
+        }
+
+        // boss scheduling
+        if (!this.boss) {
+          this.bossTimer -= dt;
+          if (this.bossTimer <= 5 && !this.bossBanner) {
+            this.bossBanner = true;
+            this.sfx.alertPing();
+            this.events.onCenterMsg('WARNING', 'A high-value target is approaching...');
+          }
+          if (this.bossTimer <= 0) {
+            this.bossTimer = 9999;
+            this.spawnBoss();
+          }
         }
       }
 
-      // boss scheduling
-      if (!this.boss) {
-        this.bossTimer -= dt;
-        if (this.bossTimer <= 5 && !this.bossBanner) {
-          this.bossBanner = true;
-          this.sfx.alertPing();
-          this.events.onCenterMsg('WARNING', 'A high-value target is approaching...');
+      // network ticks
+      if (this.netMode !== 'off' && this.net) {
+        this.stateAccum += dt;
+        if (this.stateAccum >= 1 / 15) {
+          this.stateAccum = 0;
+          this.sendNetState();
         }
-        if (this.bossTimer <= 0) {
-          this.bossTimer = 9999;
-          this.spawnBoss();
+        if (this.netMode === 'host') {
+          this.netAccum += dt;
+          if (this.netAccum >= 0.08) {
+            this.netAccum = 0;
+            this.sendNetSnap();
+          }
         }
       }
 
@@ -920,15 +1430,6 @@ export class Game {
 
       this.world.update(dt);
       this.world.trackSun(this.pos);
-    } else if (this.phase === 'dead') {
-      // death cam: slump to the ground
-      this.deathT += dt;
-      const p = Math.min(1, this.deathT / 1.1);
-      const e = 1 - Math.pow(1 - p, 3);
-      this.yawObj.position.set(this.pos.x, this.pos.y + THREE.MathUtils.lerp(this.eyeH, 0.5, e), this.pos.z);
-      this.yawObj.rotation.y = this.yaw;
-      this.pitchObj.rotation.x = this.pitch + e * 0.35;
-      this.camera.rotation.z = e * 0.5;
     }
 
     // fx always tick (so death tracers finish)
@@ -956,6 +1457,21 @@ export class Game {
     for (const p of this.pickups) {
       if (Math.abs(p.pos.x - this.pos.x) > 52 || Math.abs(p.pos.z - this.pos.z) > 52) continue;
       radar.push({ dx: p.pos.x - this.pos.x, dz: p.pos.z - this.pos.z, kind: p.kind });
+    }
+    for (const rp of this.remotePlayers.values()) {
+      if (!rp.alive) continue;
+      radar.push({
+        dx: rp.group.position.x - this.pos.x,
+        dz: rp.group.position.z - this.pos.z,
+        kind: 'ally',
+      });
+    }
+
+    const squad: SquadMember[] = [
+      { name: 'YOU', hp: Math.round(Math.max(0, this.hp)), kills: this.kills, host: this.netMode === 'host' },
+    ];
+    for (const rp of this.remotePlayers.values()) {
+      squad.push({ name: rp.name, hp: Math.round(rp.hp), kills: rp.kills, host: rp.isHost });
     }
 
     const yawDeg = ((-this.yaw * 180) / Math.PI % 360 + 360) % 360;
@@ -985,6 +1501,12 @@ export class Game {
       hurtFlash: hurt,
       lowHp: this.hp < 35,
       muted: this.sfx.isMuted,
+      mpMode: this.netMode !== 'off',
+      squadCode: this.squadCode,
+      squad,
+      respawnIn: this.respawnT > 0 ? this.respawnT : -1,
+      locked: this.isLocked(),
+      killedBy: this.killedBy,
     });
   }
 

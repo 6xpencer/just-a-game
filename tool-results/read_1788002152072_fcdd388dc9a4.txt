@@ -1,0 +1,1163 @@
+     1→/**
+     2→ * Combat entities: enemy infantry (grunt / heavy / sniper), bosses,
+     3→ * ammo & health pickups, bullet tracers and impact effects.
+     4→ * All models are procedural three.js primitives.
+     5→ */
+     6→import * as THREE from 'three';
+     7→import type { World } from './world';
+     8→import type { SoundEngine } from './audio';
+     9→
+    10→export type EnemyKind = 'grunt' | 'heavy' | 'sniper';
+    11→
+    12→export interface CombatCtx {
+    13→  playerPos: THREE.Vector3; // chest height
+    14→  playerAlive: boolean;
+    15→  world: World;
+    16→  sfx: SoundEngine;
+    17→  spawnTracer: (from: THREE.Vector3, to: THREE.Vector3, variant?: 'normal' | 'sniper') => void;
+    18→  muzzleFlash: (pos: THREE.Vector3) => void;
+    19→  damagePlayer: (dmg: number, fromPos: THREE.Vector3, killer: string) => void;
+    20→  firePing: (angleDeg: number, big: boolean) => void;
+    21→  time: number;
+    22→}
+    23→
+    24→interface KindStats {
+    25→  hp: number;
+    26→  speed: number;
+    27→  aggroRange: number;
+    28→  engageRange: number;
+    29→  preferred: number;
+    30→  burst: number;
+    31→  burstGap: number;
+    32→  cooldown: number;
+    33→  dmg: number;
+    34→  acc: number;
+    35→  aimTime: number;
+    36→  scale: number;
+    37→  moveWhileFire: boolean;
+    38→  score: number;
+    39→  ammoDrop: number;
+    40→  healthDrop: number;
+    41→}
+    42→
+    43→export const KIND_STATS: Record<EnemyKind, KindStats> = {
+    44→  grunt: {
+    45→    hp: 100, speed: 3.5, aggroRange: 34, engageRange: 27, preferred: 13,
+    46→    burst: 3, burstGap: 0.13, cooldown: 1.6, dmg: 9, acc: 0.34, aimTime: 0.55,
+    47→    scale: 1, moveWhileFire: true, score: 100, ammoDrop: 0.14, healthDrop: 0.07,
+    48→  },
+    49→  heavy: {
+    50→    hp: 250, speed: 2.3, aggroRange: 30, engageRange: 24, preferred: 10,
+    51→    burst: 6, burstGap: 0.09, cooldown: 2.1, dmg: 8, acc: 0.3, aimTime: 0.7,
+    52→    scale: 1.16, moveWhileFire: false, score: 200, ammoDrop: 0.3, healthDrop: 0.12,
+    53→  },
+    54→  sniper: {
+    55→    hp: 110, speed: 2.7, aggroRange: 58, engageRange: 50, preferred: 33,
+    56→    burst: 1, burstGap: 0, cooldown: 2.6, dmg: 23, acc: 0.62, aimTime: 1.0,
+    57→    scale: 1.02, moveWhileFire: false, score: 175, ammoDrop: 0.22, healthDrop: 0.1,
+    58→  },
+    59→};
+    60→
+    61→const skinMat = new THREE.MeshStandardMaterial({ color: 0xc9a184, roughness: 0.9 });
+    62→const gunBlack = new THREE.MeshStandardMaterial({ color: 0x1c1c20, roughness: 0.5, metalness: 0.4 });
+    63→
+    64→function stdMat(color: number, rough = 0.85): THREE.MeshStandardMaterial {
+    65→  return new THREE.MeshStandardMaterial({ color, roughness: rough });
+    66→}
+    67→
+    68→export class Enemy {
+    69→  readonly kind: EnemyKind;
+    70→  readonly group = new THREE.Group();
+    71→  hp: number;
+    72→  readonly maxHp: number;
+    73→  readonly stats: KindStats;
+    74→  dead = false;
+    75→  removeMe = false;
+    76→
+    77→  protected pos = new THREE.Vector3();
+    78→  protected yaw = 0;
+    79→  protected state: 'wander' | 'combat' = 'wander';
+    80→  protected wanderTarget: THREE.Vector3 | null = null;
+    81→  protected wanderWait = 0;
+    82→  protected strafeDir = 1;
+    83→  protected strafeTimer = 1.5;
+    84→  protected burstLeft = 0;
+    85→  protected shotTimer = 0;
+    86→  protected cooldown = 1 + Math.random() * 1.5;
+    87→  protected aimT = 0;
+    88→  protected deathT = 0;
+    89→  protected flinchT = 0;
+    90→  protected walkPhase = Math.random() * 6;
+    91→  protected alerted = false;
+    92→  pinned = false; // QA: immobile target
+    93→
+    94→  protected legL!: THREE.Group;
+    95→  protected legR!: THREE.Group;
+    96→  protected armL!: THREE.Group;
+    97→  protected armR!: THREE.Group;
+    98→  protected headMesh!: THREE.Mesh;
+    99→  protected gun!: THREE.Group;
+   100→  protected laser: THREE.Line | null = null;
+   101→  protected laserT = 0;
+   102→  protected mats: THREE.MeshStandardMaterial[] = [];
+   103→
+   104→  constructor(kind: EnemyKind, spawn: THREE.Vector3) {
+   105→    this.kind = kind;
+   106→    this.stats = KIND_STATS[kind];
+   107→    this.hp = this.stats.hp;
+   108→    this.maxHp = this.stats.hp;
+   109→    this.pos.copy(spawn);
+   110→    this.buildModel();
+   111→    this.group.position.copy(this.pos);
+   112→    this.group.scale.setScalar(this.stats.scale);
+   113→  }
+   114→
+   115→  // ------------------------------------------------------------------- model
+   116→
+   117→  private buildModel() {
+   118→    const g = this.group;
+   119→    const c =
+   120→      this.kind === 'grunt'
+   121→        ? { shirt: 0x5f6247, pants: 0x6e6650, vest: 0x3c4033, helmet: 0x4c5040 }
+   122→        : this.kind === 'heavy'
+   123→          ? { shirt: 0x43474d, pants: 0x3c3f45, vest: 0x2b2e33, helmet: 0x232529 }
+   124→          : { shirt: 0x8a7c5c, pants: 0x77694c, vest: 0x5d5a42, helmet: 0x6b6748 };
+   125→
+   126→    const shirt = stdMat(c.shirt);
+   127→    const pants = stdMat(c.pants);
+   128→    const vest = stdMat(c.vest);
+   129→    const helmet = stdMat(c.helmet);
+   130→    this.mats.push(shirt, pants, vest, helmet);
+   131→
+   132→    const mkLeg = (side: 1 | -1) => {
+   133→      const pivot = new THREE.Group();
+   134→      pivot.position.set(0.11 * side, 0.88, 0);
+   135→      const m = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.86, 0.19), pants);
+   136→      m.position.y = -0.43;
+   137→      m.castShadow = true;
+   138→      pivot.add(m);
+   139→      const boot = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.28), stdMat(0x2a2622));
+   140→      boot.position.set(0, -0.82, -0.04);
+   141→      boot.castShadow = true;
+   142→      pivot.add(boot);
+   143→      g.add(pivot);
+   144→      return pivot;
+   145→    };
+   146→    this.legL = mkLeg(-1);
+   147→    this.legR = mkLeg(1);
+   148→
+   149→    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.6, 0.26), shirt);
+   150→    torso.position.y = 1.18;
+   151→    torso.castShadow = true;
+   152→    g.add(torso);
+   153→    const armor = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.42, 0.31), vest);
+   154→    armor.position.y = 1.22;
+   155→    armor.castShadow = true;
+   156→    g.add(armor);
+   157→
+   158→    // small kind badge (orange for heavy)
+   159→    if (this.kind === 'heavy') {
+   160→      const badge = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.06, 0.02), stdMat(0xc4581f, 0.6));
+   161→      badge.position.set(0, 1.34, -0.165);
+   162→      g.add(badge);
+   163→    }
+   164→
+   165→    const mkArm = (side: 1 | -1) => {
+   166→      const pivot = new THREE.Group();
+   167→      pivot.position.set(0.27 * side, 1.42, 0);
+   168→      const m = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.58, 0.15), shirt);
+   169→      m.position.y = -0.28;
+   170→      m.castShadow = true;
+   171→      pivot.add(m);
+   172→      const hand = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.12, 0.12), skinMat);
+   173→      hand.position.y = -0.6;
+   174→      pivot.add(hand);
+   175→      g.add(pivot);
+   176→      return pivot;
+   177→    };
+   178→    this.armL = mkArm(-1);
+   179→    this.armR = mkArm(1);
+   180→
+   181→    // head + headgear
+   182→    this.headMesh = new THREE.Mesh(new THREE.SphereGeometry(0.165, 12, 10), skinMat);
+   183→    this.headMesh.position.y = 1.66;
+   184→    this.headMesh.castShadow = true;
+   185→    g.add(this.headMesh);
+   186→    if (this.kind === 'sniper') {
+   187→      const boonie = new THREE.Mesh(new THREE.ConeGeometry(0.3, 0.14, 10), helmet);
+   188→      boonie.position.y = 1.76;
+   189→      boonie.castShadow = true;
+   190→      g.add(boonie);
+   191→    } else {
+   192→      const helm = new THREE.Mesh(new THREE.SphereGeometry(0.19, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.62), helmet);
+   193→      helm.position.y = 1.68;
+   194→      helm.castShadow = true;
+   195→      g.add(helm);
+   196→      if (this.kind === 'heavy') {
+   197→        const visor = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.09, 0.06), stdMat(0x101216, 0.3));
+   198→        visor.position.set(0, 1.67, -0.16);
+   199→        g.add(visor);
+   200→      }
+   201→    }
+   202→
+   203→    // rifle
+   204→    this.gun = new THREE.Group();
+   205→    const body = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.09, 0.52), gunBlack);
+   206→    const mag = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.14, 0.06), gunBlack);
+   207→    mag.position.set(0, -0.1, 0.02);
+   208→    mag.rotation.x = 0.2;
+   209→    const stock = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.07, 0.16), stdMat(0x2c2c30));
+   210→    stock.position.set(0, -0.01, 0.32);
+   211→    if (this.kind === 'sniper') {
+   212→      const scope = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.16, 10), gunBlack);
+   213→      scope.rotation.x = Math.PI / 2;
+   214→      scope.position.set(0, 0.085, -0.02);
+   215→      this.gun.add(scope);
+   216→    }
+   217→    this.gun.add(body, mag, stock);
+   218→    this.gun.position.set(0.24, 1.28, -0.24);
+   219→    g.add(this.gun);
+   220→
+   221→    // sniper laser sight
+   222→    if (this.kind === 'sniper') {
+   223→      const lgeo = new THREE.BufferGeometry().setFromPoints([
+   224→        new THREE.Vector3(0, 0, 0),
+   225→        new THREE.Vector3(0, 0, -1),
+   226→      ]);
+   227→      const lmat = new THREE.LineBasicMaterial({ color: 0xff4a3d, transparent: true, opacity: 0 });
+   228→      this.laser = new THREE.Line(lgeo, lmat);
+   229→      this.gun.add(this.laser);
+   230→    }
+   231→  }
+   232→
+   233→  // -------------------------------------------------------------- properties
+   234→
+   235→  get position(): THREE.Vector3 {
+   236→    return this.pos;
+   237→  }
+   238→
+   239→  get isAlive(): boolean {
+   240→    return !this.dead;
+   241→  }
+   242→
+   243→  /** External stimulus (gunfire nearby, damage) makes the enemy hunt the player. */
+   244→  alert() {
+   245→    this.alerted = true;
+   246→  }
+   247→
+   248→  /** Ray vs head sphere + body cylinder. Returns hit part & distance. */
+   249→  hitTest(
+   250→    origin: THREE.Vector3,
+   251→    dir: THREE.Vector3,
+   252→    maxDist: number
+   253→  ): { dist: number; head: boolean } | null {
+   254→    const s = this.stats.scale;
+   255→    // head sphere
+   256→    const hc = new THREE.Vector3(this.pos.x, this.pos.y + 1.66 * s, this.pos.z);
+   257→    const r = 0.24 * s;
+   258→    const oc = new THREE.Vector3().subVectors(origin, hc);
+   259→    const b = oc.dot(dir);
+   260→    const c = oc.dot(oc) - r * r;
+   261→    const disc = b * b - c;
+   262→    if (disc > 0) {
+   263→      const t = -b - Math.sqrt(disc);
+   264→      if (t > 0 && t < maxDist) return { dist: t, head: true };
+   265→    }
+   266→    // body cylinder (XZ)
+   267→    const R = 0.42 * s;
+   268→    const ox = origin.x - this.pos.x;
+   269→    const oz = origin.z - this.pos.z;
+   270→    const a = dir.x * dir.x + dir.z * dir.z;
+   271→    if (a < 1e-8) return null;
+   272→    const bq = 2 * (ox * dir.x + oz * dir.z);
+   273→    const cq = ox * ox + oz * oz - R * R;
+   274→    const d2 = bq * bq - 4 * a * cq;
+   275→    if (d2 < 0) return null;
+   276→    const t = (-bq - Math.sqrt(d2)) / (2 * a);
+   277→    if (t <= 0 || t >= maxDist) return null;
+   278→    const y = origin.y + dir.y * t - this.pos.y;
+   279→    if (y < 0.05 || y > 1.52 * s) return null;
+   280→    return { dist: t, head: false };
+   281→  }
+   282→
+   283→  // ------------------------------------------------------------------- damage
+   284→
+   285→  /** returns true if this damage killed the enemy */
+   286→  takeDamage(dmg: number, head: boolean): boolean {
+   287→    if (this.dead) return false;
+   288→    this.hp -= dmg;
+   289→    this.flinchT = 0.14;
+   290→    this.alerted = true;
+   291→    if (this.hp <= 0) {
+   292→      this.die();
+   293→      void head;
+   294→      return true;
+   295→    }
+   296→    return false;
+   297→  }
+   298→
+   299→  protected die() {
+   300→    this.dead = true;
+   301→    this.deathT = 0;
+   302→    if (this.laser) {
+   303→      (this.laser.material as THREE.LineBasicMaterial).opacity = 0;
+   304→    }
+   305→  }
+   306→
+   307→  // -------------------------------------------------------------------- logic
+   308→
+   309→  update(dt: number, ctx: CombatCtx) {
+   310→    if (this.dead) {
+   311→      this.updateDeath(dt);
+   312→      return;
+   313→    }
+   314→    this.flinchT = Math.max(0, this.flinchT - dt);
+   315→
+   316→    const toPlayer = new THREE.Vector3().subVectors(ctx.playerPos, this.pos);
+   317→    toPlayer.y = 0;
+   318→    const dist = toPlayer.length();
+   319→
+   320→    if (!this.alerted && dist < this.stats.aggroRange && ctx.playerAlive) {
+   321→      this.alerted = true;
+   322→    }
+   323→    this.state = this.alerted && ctx.playerAlive ? 'combat' : 'wander';
+   324→
+   325→    if (this.state === 'wander') {
+   326→      if (!this.pinned) this.updateWander(dt, ctx);
+   327→    } else {
+   328→      this.updateCombat(dt, ctx, dist, toPlayer.normalize());
+   329→    }
+   330→
+   331→    // apply transform + animation
+   332→    this.group.position.copy(this.pos);
+   333→    this.group.rotation.y = this.yaw;
+   334→    this.animate(dt, ctx);
+   335→    this.updateLaser(ctx);
+   336→  }
+   337→
+   338→  private updateWander(dt: number, ctx: CombatCtx) {
+   339→    this.cooldown = Math.max(this.cooldown, 0.6);
+   340→    if (this.wanderWait > 0) {
+   341→      this.wanderWait -= dt;
+   342→      return;
+   343→    }
+   344→    if (!this.wanderTarget) {
+   345→      const a = Math.random() * Math.PI * 2;
+   346→      const r = 4 + Math.random() * 12;
+   347→      this.wanderTarget = new THREE.Vector3(
+   348→        this.pos.x + Math.cos(a) * r,
+   349→        0,
+   350→        this.pos.z + Math.sin(a) * r
+   351→      );
+   352→    }
+   353→    const to = new THREE.Vector3().subVectors(this.wanderTarget, this.pos);
+   354→    to.y = 0;
+   355→    if (to.length() < 0.6) {
+   356→      this.wanderTarget = null;
+   357→      this.wanderWait = 1.5 + Math.random() * 3.5;
+   358→      return;
+   359→    }
+   360→    this.moveDir(to.normalize(), this.stats.speed * 0.45, dt, ctx);
+   361→  }
+   362→
+   363→  private updateCombat(dt: number, ctx: CombatCtx, dist: number, toPlayer: THREE.Vector3) {
+   364→    // face player
+   365→    const targetYaw = Math.atan2(-toPlayer.x, -toPlayer.z) + Math.PI;
+   366→    let dy = targetYaw - this.yaw;
+   367→    while (dy > Math.PI) dy -= Math.PI * 2;
+   368→    while (dy < -Math.PI) dy += Math.PI * 2;
+   369→    this.yaw += dy * Math.min(1, dt * 8);
+   370→
+   371→    const stats = this.stats;
+   372→    const los = ctx.world.hasLOS(
+   373→      new THREE.Vector3(this.pos.x, this.pos.y + 1.4, this.pos.z),
+   374→      ctx.playerPos
+   375→    );
+   376→
+   377→    // movement
+   378→    let moving = false;
+   379→    const wantShoot = los && dist < stats.engageRange;
+   380→    if (!this.pinned && (stats.moveWhileFire || !wantShoot)) {
+   381→      if (dist > stats.preferred + 3) {
+   382→        this.moveDir(toPlayer, stats.speed, dt, ctx);
+   383→        moving = true;
+   384→      } else if (dist < stats.preferred - 4) {
+   385→        this.moveDir(toPlayer.clone().negate(), stats.speed * 0.7, dt, ctx);
+   386→        moving = true;
+   387→      } else {
+   388→        // strafe
+   389→        this.strafeTimer -= dt;
+   390→        if (this.strafeTimer <= 0) {
+   391→          this.strafeTimer = 1.2 + Math.random() * 1.8;
+   392→          this.strafeDir = Math.random() > 0.5 ? 1 : -1;
+   393→        }
+   394→        const side = new THREE.Vector3(-toPlayer.z, 0, toPlayer.x).multiplyScalar(this.strafeDir);
+   395→        this.moveDir(side, stats.speed * 0.55, dt, ctx);
+   396→        moving = true;
+   397→      }
+   398→    }
+   399→
+   400→    // firing
+   401→    if (wantShoot && !moving) {
+   402→      this.aimT += dt;
+   403→    } else if (!stats.moveWhileFire) {
+   404→      this.aimT = Math.max(0, this.aimT - dt * 0.5);
+   405→    } else {
+   406→      this.aimT = Math.max(this.aimT, 0.3);
+   407→    }
+   408→
+   409→    if (this.laser && this.aimT > stats.aimTime * 0.4 && !this.dead) {
+   410→      this.laserT = Math.min(1, this.aimT / Math.max(0.01, stats.aimTime));
+   411→    }
+   412→
+   413→    this.cooldown -= dt;
+   414→    if (this.burstLeft > 0) {
+   415→      this.shotTimer -= dt;
+   416→      if (this.shotTimer <= 0) {
+   417→        this.fireShot(ctx, dist);
+   418→        this.burstLeft--;
+   419→        this.shotTimer = stats.burstGap;
+   420→      }
+   421→    } else if (wantShoot && this.aimT >= stats.aimTime && this.cooldown <= 0) {
+   422→      this.burstLeft = stats.burst;
+   423→      this.shotTimer = 0;
+   424→      this.aimT = 0;
+   425→      this.cooldown = stats.cooldown + Math.random() * 0.8;
+   426→      if (this.kind === 'sniper') ctx.sfx.sniperCharge(dist);
+   427→    }
+   428→  }
+   429→
+   430→  private moveDir(dir: THREE.Vector3, speed: number, dt: number, ctx: CombatCtx) {
+   431→    const next = this.pos.clone().addScaledVector(dir, speed * dt);
+   432→    const before = next.clone();
+   433→    ctx.world.resolveCircle(next, 0.45, 1.7);
+   434→    // if fully blocked, try sliding at 60°
+   435→    if (next.distanceToSquared(before) < (speed * dt * 0.25) ** 2) {
+   436→      const alt = new THREE.Vector3(-dir.z, 0, dir.x).multiplyScalar(this.strafeDir);
+   437→      const n2 = this.pos.clone().addScaledVector(alt, speed * dt);
+   438→      ctx.world.resolveCircle(n2, 0.45, 1.7);
+   439→      this.pos.copy(n2);
+   440→      this.strafeTimer = Math.min(this.strafeTimer, 0.4);
+   441→    } else {
+   442→      this.pos.copy(next);
+   443→    }
+   444→    this.pos.y = 0;
+   445→  }
+   446→
+   447→  private fireShot(ctx: CombatCtx, dist: number) {
+   448→    const muzzle = new THREE.Vector3();
+   449→    this.gun.getWorldPosition(muzzle);
+   450→    ctx.muzzleFlash(muzzle);
+   451→    ctx.sfx.enemyShot(dist, this.kind === 'heavy');
+   452→    const ang = Math.atan2(ctx.playerPos.x - this.pos.x, ctx.playerPos.z - this.pos.z);
+   453→    ctx.firePing((ang * 180) / Math.PI, this.kind === 'heavy');
+   454→
+   455→    const hitRoll = Math.random() < this.stats.acc * (dist > 30 ? 0.6 : 1);
+   456→    const target = ctx.playerPos.clone();
+   457→    if (hitRoll) {
+   458→      target.x += (Math.random() - 0.5) * 0.2;
+   459→      target.y += (Math.random() - 0.5) * 0.2;
+   460→    } else {
+   461→      const off = 0.6 + Math.random() * 1.6;
+   462→      target.x += (Math.random() - 0.5) * 2 * off;
+   463→      target.y += (Math.random() - 0.5) * off;
+   464→      target.z += (Math.random() - 0.5) * 2 * off;
+   465→    }
+   466→    ctx.spawnTracer(muzzle, target, this.kind === 'sniper' ? 'sniper' : 'normal');
+   467→    if (hitRoll && ctx.playerAlive) {
+   468→      ctx.damagePlayer(this.stats.dmg, this.pos.clone(), this.kindName());
+   469→    }
+   470→  }
+   471→
+   472→  kindName(): string {
+   473→    return this.kind === 'grunt' ? 'OpFor Grunt' : this.kind === 'heavy' ? 'Juggernaut Heavy' : 'OpFor Sniper';
+   474→  }
+   475→
+   476→  private updateLaser(ctx: CombatCtx) {
+   477→    if (!this.laser) return;
+   478→    const mat = this.laser.material as THREE.LineBasicMaterial;
+   479→    if (this.laserT > 0 && !this.dead) {
+   480→      const from = new THREE.Vector3();
+   481→      this.gun.getWorldPosition(from);
+   482→      const len = ctx.playerPos.clone().sub(from);
+   483→      this.laser.scale.z = Math.max(0.01, len.length());
+   484→      this.laser.lookAt(ctx.playerPos);
+   485→      const pulse = 0.25 + 0.55 * this.laserT + Math.sin(ctx.time * 30) * 0.08;
+   486→      mat.opacity = this.laserT >= 1 ? 0.2 : pulse;
+   487→    } else {
+   488→      mat.opacity = 0;
+   489→      this.laserT = 0;
+   490→    }
+   491→    if (this.aimT <= 0.01) this.laserT = 0;
+   492→  }
+   493→
+   494→  protected animate(dt: number, ctx: CombatCtx) {
+   495→    const speed = this.state === 'wander' ? 0.45 : 0.8;
+   496→    const amp = this.state === 'combat' ? 0.5 : 0.4;
+   497→    this.walkPhase += dt * 7 * speed * 2;
+   498→    const s = Math.sin(this.walkPhase);
+   499→    this.legL.rotation.x = s * amp;
+   500→    this.legR.rotation.x = -s * amp;
+   501→
+   502→    const aiming = this.state === 'combat' && this.aimT > 0.05;
+   503→    if (aiming) {
+   504→      // raise rifle toward player
+   505→      this.armR.rotation.x = THREE.MathUtils.lerp(this.armR.rotation.x, -1.35, dt * 8);
+   506→      this.armL.rotation.x = THREE.MathUtils.lerp(this.armL.rotation.x, -1.1, dt * 8);
+   507→      this.gun.rotation.x = THREE.MathUtils.lerp(
+   508→        this.gun.rotation.x,
+   509→        Math.atan2(ctx.playerPos.y - (this.pos.y + 1.35), 8) * 0.6,
+   510→        dt * 8
+   511→      );
+   512→      this.gun.position.set(0.14, 1.4, -0.3);
+   513→    } else {
+   514→      this.armR.rotation.x = THREE.MathUtils.lerp(this.armR.rotation.x, -s * 0.4 - 0.25, dt * 6);
+   515→      this.armL.rotation.x = THREE.MathUtils.lerp(this.armL.rotation.x, s * 0.4 - 0.25, dt * 6);
+   516→      this.gun.position.set(0.24, 1.28, -0.24);
+   517→      this.gun.rotation.x = THREE.MathUtils.lerp(this.gun.rotation.x, 0.5, dt * 6);
+   518→    }
+   519→    if (this.flinchT > 0) {
+   520→      this.group.position.y += Math.sin(this.flinchT * 40) * 0.02;
+   521→      this.group.rotation.z = Math.sin(this.flinchT * 55) * 0.05;
+   522→    } else {
+   523→      this.group.rotation.z *= 0.8;
+   524→    }
+   525→  }
+   526→
+   527→  private updateDeath(dt: number) {
+   528→    this.deathT += dt;
+   529→    const p = Math.min(1, this.deathT / 0.5);
+   530→    this.group.rotation.x = -(Math.PI / 2) * (1 - Math.pow(1 - p, 2.2));
+   531→    if (this.deathT > 2.8) {
+   532→      const fade = Math.min(1, (this.deathT - 2.8) / 0.9);
+   533→      for (const m of this.mats) {
+   534→        m.transparent = true;
+   535→        m.opacity = 1 - fade;
+   536→      }
+   537→      skinMat.opacity = 1;
+   538→      if (fade >= 1) this.removeMe = true;
+   539→    }
+   540→  }
+   541→
+   542→  dispose() {
+   543→    this.group.traverse((o) => {
+   544→      if (o instanceof THREE.Mesh || o instanceof THREE.Line) {
+   545→        o.geometry.dispose();
+   546→      }
+   547→    });
+   548→  }
+   549→}
+   550→
+   551→// ------------------------------------------------------------------- Boss
+   552→
+   553→export type BossKind = 'JUGGERNAUT' | 'WARLORD';
+   554→
+   555→interface BossProfile {
+   556→  hp: number;
+   557→  speed: number;
+   558→  engage: number;
+   559→  preferred: number;
+   560→  burst: number;
+   561→  burstGap: number;
+   562→  cooldown: number;
+   563→  dmg: number;
+   564→  acc: number;
+   565→  aimTime: number;
+   566→  scale: number;
+   567→  score: number;
+   568→}
+   569→
+   570→const BOSS_PROFILES: Record<BossKind, BossProfile> = {
+   571→  JUGGERNAUT: {
+   572→    hp: 620, speed: 1.8, engage: 32, preferred: 11, burst: 10, burstGap: 0.085,
+   573→    cooldown: 2.4, dmg: 6, acc: 0.24, aimTime: 0.8, scale: 1.55, score: 1500,
+   574→  },
+   575→  WARLORD: {
+   576→    hp: 440, speed: 2.9, engage: 44, preferred: 20, burst: 2, burstGap: 0.3,
+   577→    cooldown: 1.8, dmg: 16, acc: 0.5, aimTime: 0.6, scale: 1.3, score: 1500,
+   578→  },
+   579→};
+   580→
+   581→export class Boss {
+   582→  readonly kind: BossKind;
+   583→  readonly level: number;
+   584→  readonly group = new THREE.Group();
+   585→  hp: number;
+   586→  maxHp: number;
+   587→  profile: BossProfile;
+   588→  dead = false;
+   589→  removeMe = false;
+   590→
+   591→  private pos = new THREE.Vector3();
+   592→  private yaw = 0;
+   593→  private burstLeft = 0;
+   594→  private shotTimer = 0;
+   595→  private cooldown = 2;
+   596→  private aimT = 0;
+   597→  private strafeDir = 1;
+   598→  private strafeTimer = 2;
+   599→  private deathT = 0;
+   600→  private walkPhase = 0;
+   601→  private legL!: THREE.Group;
+   602→  private legR!: THREE.Group;
+   603→  private armL!: THREE.Group;
+   604→  private armR!: THREE.Group;
+   605→  private gun!: THREE.Group;
+   606→  private mats: THREE.MeshStandardMaterial[] = [];
+   607→
+   608→  constructor(kind: BossKind, level: number, spawn: THREE.Vector3) {
+   609→    this.kind = kind;
+   610→    this.level = level;
+   611→    this.profile = { ...BOSS_PROFILES[kind] };
+   612→    this.profile.hp += (level - 1) * (kind === 'JUGGERNAUT' ? 240 : 170);
+   613→    this.profile.dmg += (level - 1) * 1.5;
+   614→    this.profile.acc = Math.min(0.5, this.profile.acc + (level - 1) * 0.04);
+   615→    this.hp = this.profile.hp;
+   616→    this.maxHp = this.profile.hp;
+   617→    this.pos.copy(spawn);
+   618→    this.buildModel();
+   619→    this.group.position.copy(this.pos);
+   620→    this.group.scale.setScalar(this.profile.scale);
+   621→  }
+   622→
+   623→  private buildModel() {
+   624→    const g = this.group;
+   625→    const isJug = this.kind === 'JUGGERNAUT';
+   626→    const armor = stdMat(isJug ? 0x2c2f35 : 0x33302b, 0.5);
+   627→    const dark = stdMat(0x1d1f24, 0.45);
+   628→    const accent = stdMat(isJug ? 0x8a3b2e : 0x7a2f2a, 0.55);
+   629→    this.mats.push(armor, dark, accent);
+   630→
+   631→    const mkLeg = (side: 1 | -1) => {
+   632→      const pivot = new THREE.Group();
+   633→      pivot.position.set(0.16 * side, 1.0, 0);
+   634→      const m = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.98, 0.26), dark);
+   635→      m.position.y = -0.49;
+   636→      m.castShadow = true;
+   637→      pivot.add(m);
+   638→      g.add(pivot);
+   639→      return pivot;
+   640→    };
+   641→    this.legL = mkLeg(-1);
+   642→    this.legR = mkLeg(1);
+   643→
+   644→    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.72, 0.4), armor);
+   645→    torso.position.y = 1.36;
+   646→    torso.castShadow = true;
+   647→    g.add(torso);
+   648→    const plate = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.4, 0.08), accent);
+   649→    plate.position.set(0, 1.42, -0.22);
+   650→    g.add(plate);
+   651→
+   652→    const mkArm = (side: 1 | -1) => {
+   653→      const pivot = new THREE.Group();
+   654→      pivot.position.set(0.38 * side, 1.62, 0);
+   655→      const m = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.68, 0.2), dark);
+   656→      m.position.y = -0.33;
+   657→      m.castShadow = true;
+   658→      pivot.add(m);
+   659→      g.add(pivot);
+   660→      return pivot;
+   661→    };
+   662→    this.armL = mkArm(-1);
+   663→    this.armR = mkArm(1);
+   664→
+   665→    const head = new THREE.Mesh(new THREE.SphereGeometry(0.2, 12, 10), dark);
+   666→    head.position.y = 1.92;
+   667→    head.castShadow = true;
+   668→    g.add(head);
+   669→    const mask = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.16, 0.1), accent);
+   670→    mask.position.set(0, 1.9, -0.17);
+   671→    g.add(mask);
+   672→    const helm = new THREE.Mesh(
+   673→      new THREE.SphereGeometry(0.23, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.6),
+   674→      armor
+   675→    );
+   676→    helm.position.y = 1.94;
+   677→    g.add(helm);
+   678→
+   679→    // weapon — big minigun for jug, heavy DMR for warlord
+   680→    this.gun = new THREE.Group();
+   681→    if (isJug) {
+   682→      const drums = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.5, 10), dark);
+   683→      drums.rotation.x = Math.PI / 2;
+   684→      drums.position.z = -0.2;
+   685→      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.5, 8), dark);
+   686→      barrel.rotation.x = Math.PI / 2;
+   687→      barrel.position.z = -0.55;
+   688→      this.gun.add(drums, barrel);
+   689→    } else {
+   690→      const body = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.12, 0.8), dark);
+   691→      const scope = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.2, 8), dark);
+   692→      scope.rotation.x = Math.PI / 2;
+   693→      scope.position.set(0, 0.1, -0.1);
+   694→      this.gun.add(body, scope);
+   695→    }
+   696→    this.gun.position.set(0.3, 1.5, -0.35);
+   697→    g.add(this.gun);
+   698→  }
+   699→
+   700→  get position(): THREE.Vector3 {
+   701→    return this.pos;
+   702→  }
+   703→
+   704→  get isAlive(): boolean {
+   705→    return !this.dead;
+   706→  }
+   707→
+   708→  hitTest(
+   709→    origin: THREE.Vector3,
+   710→    dir: THREE.Vector3,
+   711→    maxDist: number
+   712→  ): { dist: number; head: boolean } | null {
+   713→    const s = this.profile.scale;
+   714→    const hc = new THREE.Vector3(this.pos.x, this.pos.y + 1.92 * s, this.pos.z);
+   715→    const oc = new THREE.Vector3().subVectors(origin, hc);
+   716→    const b = oc.dot(dir);
+   717→    const c = oc.dot(oc) - (0.3 * s) ** 2;
+   718→    const disc = b * b - c;
+   719→    if (disc > 0) {
+   720→      const t = -b - Math.sqrt(disc);
+   721→      if (t > 0 && t < maxDist) return { dist: t, head: true };
+   722→    }
+   723→    const R = 0.62 * s;
+   724→    const ox = origin.x - this.pos.x;
+   725→    const oz = origin.z - this.pos.z;
+   726→    const a = dir.x * dir.x + dir.z * dir.z;
+   727→    if (a < 1e-8) return null;
+   728→    const bq = 2 * (ox * dir.x + oz * dir.z);
+   729→    const cq = ox * ox + oz * oz - R * R;
+   730→    const d2 = bq * bq - 4 * a * cq;
+   731→    if (d2 < 0) return null;
+   732→    const t = (-bq - Math.sqrt(d2)) / (2 * a);
+   733→    if (t <= 0 || t >= maxDist) return null;
+   734→    const y = origin.y + dir.y * t - this.pos.y;
+   735→    if (y < 0.05 || y > 1.85 * s) return null;
+   736→    return { dist: t, head: false };
+   737→  }
+   738→
+   739→  takeDamage(dmg: number, head: boolean): boolean {
+   740→    if (this.dead) return false;
+   741→    this.hp -= head ? dmg * 1.5 : dmg;
+   742→    if (this.hp <= 0) {
+   743→      this.dead = true;
+   744→      this.deathT = 0;
+   745→      return true;
+   746→    }
+   747→    return false;
+   748→  }
+   749→
+   750→  update(dt: number, ctx: CombatCtx) {
+   751→    if (this.dead) {
+   752→      this.deathT += dt;
+   753→      const p = Math.min(1, this.deathT / 0.8);
+   754→      this.group.rotation.x = -(Math.PI / 2) * (1 - Math.pow(1 - p, 2));
+   755→      if (this.deathT > 3.4) {
+   756→        const fade = Math.min(1, (this.deathT - 3.4) / 1);
+   757→        for (const m of this.mats) {
+   758→          m.transparent = true;
+   759→          m.opacity = 1 - fade;
+   760→        }
+   761→        if (fade >= 1) this.removeMe = true;
+   762→      }
+   763→      return;
+   764→    }
+   765→
+   766→    const toPlayer = new THREE.Vector3().subVectors(ctx.playerPos, this.pos);
+   767→    toPlayer.y = 0;
+   768→    const dist = toPlayer.length();
+   769→    const dir = toPlayer.clone().normalize();
+   770→
+   771→    const targetYaw = Math.atan2(-dir.x, -dir.z) + Math.PI;
+   772→    let dy = targetYaw - this.yaw;
+   773→    while (dy > Math.PI) dy -= Math.PI * 2;
+   774→    while (dy < -Math.PI) dy += Math.PI * 2;
+   775→    this.yaw += dy * Math.min(1, dt * 4.5);
+   776→
+   777→    const los = ctx.world.hasLOS(
+   778→      new THREE.Vector3(this.pos.x, this.pos.y + 1.6, this.pos.z),
+   779→      ctx.playerPos
+   780→    );
+   781→    const wantShoot = los && dist < this.profile.engage && ctx.playerAlive;
+   782→
+   783→    // move: bosses never stop hunting
+   784→    if (dist > this.profile.preferred + 3) {
+   785→      const next = this.pos.clone().addScaledVector(dir, this.profile.speed * dt);
+   786→      ctx.world.resolveCircle(next, 0.55 * this.profile.scale, 2.2);
+   787→      this.pos.copy(next);
+   788→      this.walkPhase += dt * 5;
+   789→    } else if (dist < this.profile.preferred - 5) {
+   790→      const next = this.pos.clone().addScaledVector(dir, -this.profile.speed * 0.6 * dt);
+   791→      ctx.world.resolveCircle(next, 0.55 * this.profile.scale, 2.2);
+   792→      this.pos.copy(next);
+   793→    } else {
+   794→      this.strafeTimer -= dt;
+   795→      if (this.strafeTimer <= 0) {
+   796→        this.strafeTimer = 1.5 + Math.random() * 2;
+   797→        this.strafeDir = Math.random() > 0.5 ? 1 : -1;
+   798→      }
+   799→      const side = new THREE.Vector3(-dir.z, 0, dir.x).multiplyScalar(this.strafeDir);
+   800→      const next = this.pos.clone().addScaledVector(side, this.profile.speed * 0.5 * dt);
+   801→      ctx.world.resolveCircle(next, 0.55 * this.profile.scale, 2.2);
+   802→      this.pos.copy(next);
+   803→    }
+   804→    this.pos.y = 0;
+   805→
+   806→    // shooting
+   807→    this.cooldown -= dt;
+   808→    if (this.burstLeft > 0) {
+   809→      this.shotTimer -= dt;
+   810→      if (this.shotTimer <= 0) {
+   811→        this.fireShot(ctx, dist);
+   812→        this.burstLeft--;
+   813→        this.shotTimer = this.profile.burstGap;
+   814→      }
+   815→    } else if (wantShoot && this.cooldown <= 0) {
+   816→      this.aimT += dt;
+   817→      if (this.aimT >= this.profile.aimTime) {
+   818→        this.burstLeft = this.profile.burst;
+   819→        this.shotTimer = 0;
+   820→        this.aimT = 0;
+   821→        this.cooldown = this.profile.cooldown + Math.random() * 0.7;
+   822→      }
+   823→    }
+   824→
+   825→    this.group.position.copy(this.pos);
+   826→    this.group.rotation.y = this.yaw;
+   827→
+   828→    // anim
+   829→    const s = Math.sin(this.walkPhase);
+   830→    this.legL.rotation.x = s * 0.42;
+   831→    this.legR.rotation.x = -s * 0.42;
+   832→    if (wantShoot) {
+   833→      this.armR.rotation.x = THREE.MathUtils.lerp(this.armR.rotation.x, -1.3, dt * 5);
+   834→      this.armL.rotation.x = THREE.MathUtils.lerp(this.armL.rotation.x, -1.05, dt * 5);
+   835→    }
+   836→  }
+   837→
+   838→  private fireShot(ctx: CombatCtx, dist: number) {
+   839→    const muzzle = new THREE.Vector3();
+   840→    this.gun.getWorldPosition(muzzle);
+   841→    ctx.muzzleFlash(muzzle);
+   842→    ctx.sfx.enemyShot(dist, true);
+   843→    const ang = Math.atan2(ctx.playerPos.x - this.pos.x, ctx.playerPos.z - this.pos.z);
+   844→    ctx.firePing((ang * 180) / Math.PI, true);
+   845→
+   846→    const hitRoll = Math.random() < this.profile.acc;
+   847→    const target = ctx.playerPos.clone();
+   848→    if (hitRoll) {
+   849→      target.x += (Math.random() - 0.5) * 0.2;
+   850→      target.y += (Math.random() - 0.5) * 0.2;
+   851→    } else {
+   852→      const off = 0.8 + Math.random() * 1.8;
+   853→      target.x += (Math.random() - 0.5) * 2 * off;
+   854→      target.y += (Math.random() - 0.5) * off;
+   855→      target.z += (Math.random() - 0.5) * 2 * off;
+   856→    }
+   857→    ctx.spawnTracer(muzzle, target, 'sniper');
+   858→    if (hitRoll && ctx.playerAlive) {
+   859→      ctx.damagePlayer(this.profile.dmg, this.pos.clone(), `${this.kind} (Lv.${this.level})`);
+   860→    }
+   861→  }
+   862→
+   863→  dispose() {
+   864→    this.group.traverse((o) => {
+   865→      if (o instanceof THREE.Mesh) o.geometry.dispose();
+   866→    });
+   867→  }
+   868→}
+   869→
+   870→// ------------------------------------------------------------------ pickups
+   871→
+   872→export type PickupKind = 'ammo' | 'health';
+   873→
+   874→export class Pickup {
+   875→  readonly kind: PickupKind;
+   876→  readonly group = new THREE.Group();
+   877→  removeMe = false;
+   878→  private t = Math.random() * 6;
+   879→  private life = 32;
+   880→
+   881→  constructor(kind: PickupKind, pos: THREE.Vector3) {
+   882→    this.kind = kind;
+   883→    this.group.position.set(pos.x, 0, pos.z);
+   884→
+   885→    if (kind === 'ammo') {
+   886→      const box = new THREE.Mesh(
+   887→        new THREE.BoxGeometry(0.56, 0.34, 0.36),
+   888→        stdMat(0x55603c, 0.7)
+   889→      );
+   890→      box.castShadow = true;
+   891→      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.1, 0.38), stdMat(0xd9c46a, 0.5));
+   892→      stripe.position.y = 0.04;
+   893→      this.group.add(box, stripe);
+   894→    } else {
+   895→      const box = new THREE.Mesh(
+   896→        new THREE.BoxGeometry(0.42, 0.42, 0.42),
+   897→        stdMat(0xe8e4da, 0.5)
+   898→      );
+   899→      box.castShadow = true;
+   900→      const c1 = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.1, 0.02), stdMat(0xc03a2e, 0.5));
+   901→      c1.position.z = -0.22;
+   902→      const c2 = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.3, 0.02), stdMat(0xc03a2e, 0.5));
+   903→      c2.position.z = -0.22;
+   904→      this.group.add(box, c1, c2);
+   905→    }
+   906→    // glow ring so it's visible in the field
+   907→    const ring = new THREE.Mesh(
+   908→      new THREE.RingGeometry(0.42, 0.5, 24),
+   909→      new THREE.MeshBasicMaterial({
+   910→        color: kind === 'ammo' ? 0xd9c46a : 0x5fd07a,
+   911→        transparent: true,
+   912→        opacity: 0.55,
+   913→        side: THREE.DoubleSide,
+   914→      })
+   915→    );
+   916→    ring.rotation.x = -Math.PI / 2;
+   917→    ring.position.y = 0.03;
+   918→    this.group.add(ring);
+   919→  }
+   920→
+   921→  update(dt: number) {
+   922→    this.t += dt;
+   923→    this.life -= dt;
+   924→    this.group.rotation.y += dt * 1.6;
+   925→    this.group.position.y = 0.35 + Math.sin(this.t * 2.2) * 0.08;
+   926→    if (this.life < 6) {
+   927→      const blink = Math.sin(this.t * 10) > 0;
+   928→      this.group.visible = blink;
+   929→    }
+   930→    if (this.life <= 0) this.removeMe = true;
+   931→  }
+   932→
+   933→  get pos(): THREE.Vector3 {
+   934→    return this.group.position;
+   935→  }
+   936→
+   937→  dispose() {
+   938→    this.group.traverse((o) => {
+   939→      if (o instanceof THREE.Mesh) o.geometry.dispose();
+   940→    });
+   941→  }
+   942→}
+   943→
+   944→// -------------------------------------------------------------- FX systems
+   945→
+   946→export class TracerPool {
+   947→  private pool: {
+   948→    mesh: THREE.Mesh;
+   949→    from: THREE.Vector3;
+   950→    to: THREE.Vector3;
+   951→    t: number;
+   952→    dur: number;
+   953→    len: number;
+   954→  }[] = [];
+   955→  private free: THREE.Mesh[] = [];
+   956→
+   957→  constructor(scene: THREE.Scene, count = 48) {
+   958→    const geo = new THREE.BoxGeometry(0.018, 0.018, 1);
+   959→    geo.translate(0, 0, -0.5);
+   960→    for (let i = 0; i < count; i++) {
+   961→      const mat = new THREE.MeshBasicMaterial({
+   962→        color: 0xffd98a,
+   963→        transparent: true,
+   964→        opacity: 0.9,
+   965→        blending: THREE.AdditiveBlending,
+   966→        depthWrite: false,
+   967→      });
+   968→      const m = new THREE.Mesh(geo, mat);
+   969→      m.visible = false;
+   970→      scene.add(m);
+   971→      this.free.push(m);
+   972→    }
+   973→  }
+   974→
+   975→  spawn(from: THREE.Vector3, to: THREE.Vector3, variant: 'normal' | 'sniper' = 'normal') {
+   976→    const mesh = this.free.pop();
+   977→    if (!mesh) return;
+   978→    const dist = from.distanceTo(to);
+   979→    if (dist < 0.5) return;
+   980→    const len = Math.min(variant === 'sniper' ? 10 : 5.5, dist);
+   981→    (mesh.material as THREE.MeshBasicMaterial).color.setHex(variant === 'sniper' ? 0xff6a55 : 0xffd98a);
+   982→    (mesh.material as THREE.MeshBasicMaterial).opacity = 0.95;
+   983→    mesh.position.copy(from);
+   984→    mesh.lookAt(to);
+   985→    mesh.scale.set(1, 1, len);
+   986→    mesh.visible = true;
+   987→    this.pool.push({
+   988→      mesh,
+   989→      from: from.clone(),
+   990→      to: to.clone(),
+   991→      t: 0,
+   992→      dur: Math.max(0.05, dist / 340),
+   993→      len,
+   994→    });
+   995→  }
+   996→
+   997→  update(dt: number) {
+   998→    for (let i = this.pool.length - 1; i >= 0; i--) {
+   999→      const tr = this.pool[i];
+  1000→      tr.t += dt;
+  1001→      const p = tr.t / tr.dur;
+  1002→      if (p >= 1.35) {
+  1003→        tr.mesh.visible = false;
+  1004→        this.free.push(tr.mesh);
+  1005→        this.pool.splice(i, 1);
+  1006→        continue;
+  1007→      }
+  1008→      const dir = new THREE.Vector3().subVectors(tr.to, tr.from).normalize();
+  1009→      const headDist = p * (tr.from.distanceTo(tr.to) + tr.len);
+  1010→      tr.mesh.position.copy(tr.from).addScaledVector(dir, Math.min(headDist - tr.len, tr.from.distanceTo(tr.to)));
+  1011→      (tr.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.95 * (1.35 - p));
+  1012→    }
+  1013→  }
+  1014→
+  1015→  reset() {
+  1016→    for (const tr of this.pool) {
+  1017→      tr.mesh.visible = false;
+  1018→      this.free.push(tr.mesh);
+  1019→    }
+  1020→    this.pool.length = 0;
+  1021→  }
+  1022→}
+  1023→
+  1024→function radialSpriteTexture(color: string): THREE.CanvasTexture {
+  1025→  const c = document.createElement('canvas');
+  1026→  c.width = c.height = 64;
+  1027→  const ctx = c.getContext('2d')!;
+  1028→  const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+  1029→  g.addColorStop(0, color);
+  1030→  g.addColorStop(1, 'rgba(0,0,0,0)');
+  1031→  ctx.fillStyle = g;
+  1032→  ctx.fillRect(0, 0, 64, 64);
+  1033→  const tex = new THREE.CanvasTexture(c);
+  1034→  tex.colorSpace = THREE.SRGBColorSpace;
+  1035→  return tex;
+  1036→}
+  1037→
+  1038→interface FxSprite {
+  1039→  sprite: THREE.Sprite;
+  1040→  t: number;
+  1041→  dur: number;
+  1042→  grow: number;
+  1043→  baseScale: number;
+  1044→}
+  1045→
+  1046→export class ImpactFX {
+  1047→  private pool: FxSprite[] = [];
+  1048→  private free: THREE.Sprite[] = [];
+  1049→  private dustTex = radialSpriteTexture('rgba(190,165,120,0.85)');
+  1050→  private bloodTex = radialSpriteTexture('rgba(150,20,15,0.9)');
+  1051→  private sparkTex = radialSpriteTexture('rgba(255,230,170,1)');
+  1052→
+  1053→  constructor(scene: THREE.Scene, count = 40) {
+  1054→    for (let i = 0; i < count; i++) {
+  1055→      const s = new THREE.Sprite(new THREE.SpriteMaterial({ transparent: true, depthWrite: false }));
+  1056→      s.visible = false;
+  1057→      scene.add(s);
+  1058→      this.free.push(s);
+  1059→    }
+  1060→  }
+  1061→
+  1062→  private emit(
+  1063→    pos: THREE.Vector3,
+  1064→    tex: THREE.Texture,
+  1065→    baseScale: number,
+  1066→    dur: number,
+  1067→    grow: number,
+  1068→    opacity = 0.9
+  1069→  ) {
+  1070→    const s = this.free.pop();
+  1071→    if (!s) return;
+  1072→    const mat = s.material as THREE.SpriteMaterial;
+  1073→    mat.map = tex;
+  1074→    mat.opacity = opacity;
+  1075→    mat.needsUpdate = true;
+  1076→    s.position.copy(pos);
+  1077→    s.scale.setScalar(baseScale);
+  1078→    s.visible = true;
+  1079→    this.pool.push({ sprite: s, t: 0, dur, grow, baseScale });
+  1080→  }
+  1081→
+  1082→  dust(pos: THREE.Vector3) {
+  1083→    this.emit(pos, this.dustTex, 0.3, 0.5, 2.2, 0.75);
+  1084→  }
+  1085→
+  1086→  sparks(pos: THREE.Vector3) {
+  1087→    this.emit(pos, this.sparkTex, 0.22, 0.14, 1.4, 1);
+  1088→  }
+  1089→
+  1090→  blood(pos: THREE.Vector3) {
+  1091→    this.emit(pos, this.bloodTex, 0.26, 0.35, 1.8, 0.85);
+  1092→  }
+  1093→
+  1094→  bossDust(pos: THREE.Vector3) {
+  1095→    for (let i = 0; i < 5; i++) {
+  1096→      this.emit(
+  1097→        pos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 2, Math.random() * 1.5, (Math.random() - 0.5) * 2)),
+  1098→        this.dustTex,
+  1099→        0.8,
+  1100→        0.9,
+  1101→        2.8,
+  1102→        0.8
+  1103→      );
+  1104→    }
+  1105→  }
+  1106→
+  1107→  update(dt: number) {
+  1108→    for (let i = this.pool.length - 1; i >= 0; i--) {
+  1109→      const f = this.pool[i];
+  1110→      f.t += dt;
+  1111→      const p = f.t / f.dur;
+  1112→      if (p >= 1) {
+  1113→        f.sprite.visible = false;
+  1114→        this.free.push(f.sprite);
+  1115→        this.pool.splice(i, 1);
+  1116→        continue;
+  1117→      }
+  1118→      const mat = f.sprite.material as THREE.SpriteMaterial;
+  1119→      mat.opacity = 0.9 * (1 - p);
+  1120→      f.sprite.scale.setScalar(f.baseScale * (1 + p * f.grow));
+  1121→      f.sprite.position.y += dt * 0.4;
+  1122→    }
+  1123→  }
+  1124→
+  1125→  reset() {
+  1126→    for (const f of this.pool) {
+  1127→      f.sprite.visible = false;
+  1128→      this.free.push(f.sprite);
+  1129→    }
+  1130→    this.pool.length = 0;
+  1131→  }
+  1132→}
+  1133→
+  1134→/** Pooled point-lights for world-space muzzle flashes. */
+  1135→export class MuzzleLights {
+  1136→  private lights: { light: THREE.PointLight; t: number }[] = [];
+  1137→
+  1138→  constructor(scene: THREE.Scene, count = 6) {
+  1139→    for (let i = 0; i < count; i++) {
+  1140→      const l = new THREE.PointLight(0xffc873, 0, 14, 2);
+  1141→      scene.add(l);
+  1142→      this.lights.push({ light: l, t: 0 });
+  1143→    }
+  1144→  }
+  1145→
+  1146→  flash(pos: THREE.Vector3, intensity = 26) {
+  1147→    const slot = this.lights.find((l) => l.t <= 0) ?? this.lights[0];
+  1148→    slot.light.position.copy(pos);
+  1149→    slot.light.intensity = intensity;
+  1150→    slot.t = 0.05;
+  1151→  }
+  1152→
+  1153→  update(dt: number) {
+  1154→    for (const s of this.lights) {
+  1155→      if (s.t > 0) {
+  1156→        s.t -= dt;
+  1157→        s.light.intensity *= Math.exp(-dt * 30);
+  1158→        if (s.t <= 0) s.light.intensity = 0;
+  1159→      }
+  1160→    }
+  1161→  }
+  1162→}
+  1163→

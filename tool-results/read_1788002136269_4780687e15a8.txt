@@ -1,0 +1,1046 @@
+     1→/**
+     2→ * OPERATION SANDSTORM — main game engine.
+     3→ * FPS survival: open desert combat zone, permanent daylight,
+     4→ * wave-style enemies with occasional respawns, escalating bosses,
+     5→ * random ammo/health drops, death => restart with new enemy variants.
+     6→ *
+     7→ * Input: WASD move / Space jump / Shift sprint / C crouch / R reload
+     8→ *        RIGHT mouse = fire, LEFT mouse = aim (per design spec)
+     9→ */
+    10→import * as THREE from 'three';
+    11→import { World } from './world';
+    12→import { Weapon } from './weapon';
+    13→import {
+    14→  Boss,
+    15→  CombatCtx,
+    16→  Enemy,
+    17→  EnemyKind,
+    18→  ImpactFX,
+    19→  MuzzleLights,
+    20→  Pickup,
+    21→  TracerPool,
+    22→  type BossKind,
+    23→  type PickupKind,
+    24→} from './entities';
+    25→import { SoundEngine } from './audio';
+    26→
+    27→export type GamePhase = 'menu' | 'playing' | 'paused' | 'dead';
+    28→
+    29→export interface RadarDot {
+    30→  dx: number; // east offset meters
+    31→  dz: number; // south offset meters (z+)
+    32→  kind: EnemyKind | 'boss' | 'ammo' | 'health';
+    33→}
+    34→
+    35→export interface HudSnapshot {
+    36→  hp: number;
+    37→  ammo: number;
+    38→  reserve: number;
+    39→  reloading: boolean;
+    40→  reloadPct: number;
+    41→  score: number;
+    42→  kills: number;
+    43→  timeAlive: number;
+    44→  bossActive: boolean;
+    45→  bossName: string;
+    46→  bossHp: number;
+    47→  bossMaxHp: number;
+    48→  crosshairGap: number;
+    49→  ads: boolean;
+    50→  sprint: boolean;
+    51→  radar: RadarDot[];
+    52→  yawDeg: number;
+    53→  enemiesAlive: number;
+    54→  threatLevel: number;
+    55→  lowAmmo: boolean;
+    56→  hurtFlash: number; // 0..1 recent damage vignette
+    57→  lowHp: boolean;
+    58→  muted: boolean;
+    59→}
+    60→
+    61→export interface DeathStats {
+    62→  score: number;
+    63→  kills: number;
+    64→  timeAlive: number;
+    65→  best: number;
+    66→  killedBy: string;
+    67→  bossKills: number;
+    68→}
+    69→
+    70→export interface EngineEvents {
+    71→  onHud(h: HudSnapshot): void;
+    72→  onHitmarker(head: boolean, kill: boolean): void;
+    73→  onKillFeed(text: string, head: boolean): void;
+    74→  onDamageFrom(angleDeg: number): void;
+    75→  onCenterMsg(text: string, sub: string): void;
+    76→  onPhase(p: GamePhase): void;
+    77→  onDeathStats(s: DeathStats): void;
+    78→  onFirePing(angleDeg: number, big: boolean): void;
+    79→}
+    80→
+    81→const EYE_STAND = 1.66;
+    82→const EYE_CROUCH = 1.12;
+    83→const GRAVITY = 21;
+    84→const JUMP_V = 7.4;
+    85→const WALK_SPEED = 5.2;
+    86→const SPRINT_SPEED = 8.3;
+    87→const CROUCH_SPEED = 2.4;
+    88→const PLAYER_RADIUS = 0.42;
+    89→const BASE_FOV = 74;
+    90→const ADS_FOV = 56;
+    91→const SPRINT_FOV = 80;
+    92→
+    93→interface SpawnQueueItem {
+    94→  t: number;
+    95→  kind: EnemyKind;
+    96→}
+    97→
+    98→export class Game {
+    99→  private renderer: THREE.WebGLRenderer;
+   100→  private camera: THREE.PerspectiveCamera;
+   101→  private yawObj = new THREE.Object3D();
+   102→  private pitchObj = new THREE.Object3D();
+   103→  private world: World;
+   104→  private weapon: Weapon;
+   105→  private sfx = new SoundEngine();
+   106→
+   107→  private enemies: Enemy[] = [];
+   108→  private boss: Boss | null = null;
+   109→  private pickups: Pickup[] = [];
+   110→  private tracers: TracerPool;
+   111→  private impacts: ImpactFX;
+   112→  private muzzles: MuzzleLights;
+   113→
+   114→  // player state
+   115→  private pos = new THREE.Vector3(0, 0, 96);
+   116→  private vel = new THREE.Vector3();
+   117→  private onGround = true;
+   118→  private crouching = false;
+   119→  private sprinting = false;
+   120→  private hp = 100;
+   121→  private lastDamageT = -99;
+   122→  private yaw = 0;
+   123→  private pitch = 0;
+   124→  private eyeH = EYE_STAND;
+   125→  private bobPhase = 0;
+   126→  private stepDist = 0;
+   127→  private heartT = 0;
+   128→  private deathT = 0;
+   129→
+   130→  // game state
+   131→  private phase: GamePhase = 'menu';
+   132→  private time = 0;
+   133→  private timeAlive = 0;
+   134→  private score = 0;
+   135→  private kills = 0;
+   136→  private bossKills = 0;
+   137→  private deathCount = 0;
+   138→  private heavyUnlocked = false;
+   139→  private sniperUnlocked = false;
+   140→  private pityDrop = false;
+   141→  private bossTimer = 70;
+   142→  private bossBanner = false;
+   143→  private respawnQueue: SpawnQueueItem[] = [];
+   144→  private killedBy = 'OpFor';
+   145→  private best = 0;
+   146→
+   147→  // input
+   148→  private keys = new Set<string>();
+   149→  private fireHeld = false;
+   150→  private adsHeld = false;
+   151→  private reloadQueued = false;
+   152→  private lookDX = 0;
+   153→  private lookDY = 0;
+   154→  sensitivity = 1;
+   155→
+   156→  // loop
+   157→  private raf = 0;
+   158→  private clock = new THREE.Clock();
+   159→  private hudAccum = 0;
+   160→  private disposed = false;
+   161→
+   162→  private tmpV1 = new THREE.Vector3();
+   163→  private tmpV2 = new THREE.Vector3();
+   164→  private tmpQ = new THREE.Quaternion();
+   165→
+   166→  constructor(
+   167→    private container: HTMLElement,
+   168→    private events: EngineEvents
+   169→  ) {
+   170→    this.renderer = new THREE.WebGLRenderer({
+   171→      antialias: true,
+   172→      powerPreference: 'high-performance',
+   173→    });
+   174→    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+   175→    this.renderer.setSize(container.clientWidth, container.clientHeight);
+   176→    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+   177→    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+   178→    this.renderer.toneMappingExposure = 1.06;
+   179→    this.renderer.shadowMap.enabled = true;
+   180→    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+   181→    this.renderer.autoClear = false;
+   182→    container.appendChild(this.renderer.domElement);
+   183→    this.renderer.domElement.style.display = 'block';
+   184→
+   185→    // camera rig
+   186→    this.camera = new THREE.PerspectiveCamera(BASE_FOV, this.aspect(), 0.08, 400);
+   187→    this.pitchObj.add(this.camera);
+   188→    this.yawObj.add(this.pitchObj);
+   189→    this.yawObj.position.set(this.pos.x, EYE_STAND, this.pos.z);
+   190→
+   191→    const scene = new THREE.Scene();
+   192→    scene.add(this.yawObj);
+   193→    this.world = new World(scene);
+   194→    this.tracers = new TracerPool(scene);
+   195→    this.impacts = new ImpactFX(scene);
+   196→    this.muzzles = new MuzzleLights(scene);
+   197→
+   198→    this.weapon = new Weapon(
+   199→      this.sfx,
+   200→      {
+   201→        onFire: (spread, adsT) => this.onPlayerFire(spread, adsT),
+   202→        onDryFire: () => undefined,
+   203→      },
+   204→      this.aspect()
+   205→    );
+   206→
+   207→    try {
+   208→      this.best = Number(localStorage.getItem('sandstorm_best') ?? '0') || 0;
+   209→    } catch {
+   210→      this.best = 0;
+   211→    }
+   212→
+   213→    this.bindInput();
+   214→    this.onResize();
+   215→    this.clock.start();
+   216→    this.loop();
+   217→  }
+   218→
+   219→  private aspect(): number {
+   220→    return Math.max(0.2, this.container.clientWidth / Math.max(1, this.container.clientHeight));
+   221→  }
+   222→
+   223→  // ------------------------------------------------------------------- input
+   224→
+   225→  private onKeyDown = (e: KeyboardEvent) => {
+   226→    if (e.code === 'Tab') e.preventDefault();
+   227→    this.keys.add(e.code);
+   228→    if (e.code === 'KeyR') this.reloadQueued = true;
+   229→    if (e.code === 'KeyM' && this.phase !== 'menu') {
+   230→      this.sfx.setMuted(!this.sfx.isMuted);
+   231→      this.events.onCenterMsg(this.sfx.isMuted ? 'AUDIO MUTED' : 'AUDIO ON', '');
+   232→    }
+   233→    if (e.code === 'Space' && this.phase === 'playing') e.preventDefault();
+   234→  };
+   235→
+   236→  private onKeyUp = (e: KeyboardEvent) => {
+   237→    this.keys.delete(e.code);
+   238→  };
+   239→
+   240→  private onMouseDown = (e: MouseEvent) => {
+   241→    if (this.phase !== 'playing' || !this.isLocked()) return;
+   242→    if (e.button === 0) this.adsHeld = true; // LEFT = aim
+   243→    if (e.button === 2) this.fireHeld = true; // RIGHT = fire
+   244→  };
+   245→
+   246→  private onMouseUp = (e: MouseEvent) => {
+   247→    if (e.button === 0) this.adsHeld = false;
+   248→    if (e.button === 2) this.fireHeld = false;
+   249→  };
+   250→
+   251→  private onMouseMove = (e: MouseEvent) => {
+   252→    if (!this.isLocked() || this.phase !== 'playing') return;
+   253→    const adsMul = THREE.MathUtils.lerp(1, 0.55, this.weapon.adsT);
+   254→    const s = 0.0021 * this.sensitivity * adsMul;
+   255→    this.yaw -= e.movementX * s;
+   256→    this.pitch -= e.movementY * s;
+   257→    this.pitch = THREE.MathUtils.clamp(this.pitch, -1.45, 1.45);
+   258→    this.lookDX += e.movementX * s;
+   259→    this.lookDY += e.movementY * s;
+   260→  };
+   261→
+   262→  private onContext = (e: Event) => e.preventDefault();
+   263→
+   264→  private onPointerLockChange = () => {
+   265→    if (!this.isLocked() && this.phase === 'playing') {
+   266→      this.setPhase('paused');
+   267→    }
+   268→  };
+   269→
+   270→  private onWindowBlur = () => {
+   271→    if (this.phase === 'playing') this.setPhase('paused');
+   272→  };
+   273→
+   274→  private onResizeEvt = () => this.onResize();
+   275→
+   276→  private bindInput() {
+   277→    window.addEventListener('keydown', this.onKeyDown);
+   278→    window.addEventListener('keyup', this.onKeyUp);
+   279→    window.addEventListener('mousedown', this.onMouseDown);
+   280→    window.addEventListener('mouseup', this.onMouseUp);
+   281→    window.addEventListener('mousemove', this.onMouseMove);
+   282→    window.addEventListener('contextmenu', this.onContext);
+   283→    document.addEventListener('pointerlockchange', this.onPointerLockChange);
+   284→    window.addEventListener('blur', this.onWindowBlur);
+   285→    window.addEventListener('resize', this.onResizeEvt);
+   286→  }
+   287→
+   288→  private isLocked(): boolean {
+   289→    return document.pointerLockElement === this.renderer.domElement;
+   290→  }
+   291→
+   292→  // ------------------------------------------------------------ public API
+   293→
+   294→  startGame() {
+   295→    this.sfx.init();
+   296→    this.sfx.deploy();
+   297→    this.resetRun();
+   298→    this.requestLock();
+   299→    this.setPhase('playing');
+   300→  }
+   301→
+   302→  resume() {
+   303→    if (this.phase !== 'paused') return;
+   304→    this.sfx.resume();
+   305→    this.requestLock();
+   306→    this.setPhase('playing');
+   307→  }
+   308→
+   309→  restart() {
+   310→    this.sfx.resume();
+   311→    this.resetRun();
+   312→    this.requestLock();
+   313→    this.setPhase('playing');
+   314→  }
+   315→
+   316→  requestLock() {
+   317→    if (!this.isLocked()) {
+   318→      const el = this.renderer.domElement;
+   319→      const p = el.requestPointerLock() as unknown as Promise<void> | undefined;
+   320→      if (p && typeof p.catch === 'function') p.catch(() => undefined);
+   321→    }
+   322→  }
+   323→
+   324→  toggleMute(): boolean {
+   325→    this.sfx.setMuted(!this.sfx.isMuted);
+   326→    return this.sfx.isMuted;
+   327→  }
+   328→
+   329→  /** Debug/verification probe. */
+   330→  debug() {
+   331→    return {
+   332→      pos: [Number(this.pos.x.toFixed(2)), Number(this.pos.y.toFixed(2)), Number(this.pos.z.toFixed(2))],
+   333→      yawDeg: Math.round((((-this.yaw * 180) / Math.PI) % 360 + 360) % 360),
+   334→      hp: Math.round(this.hp),
+   335→      phase: this.phase,
+   336→      enemies: this.enemies.filter((e) => e.isAlive).length,
+   337→      boss: this.boss?.kind ?? null,
+   338→      score: this.score,
+   339→      kills: this.kills,
+   340→      ammo: this.weapon.ammo,
+   341→      reserve: this.weapon.reserve,
+   342→    };
+   343→  }
+   344→
+   345→  /** QA helper: spawn a pinned, alerted grunt directly ahead for combat verification. */
+   346→  debugSpawnAhead(): number[] {
+   347→    this.camera.getWorldQuaternion(this.tmpQ);
+   348→    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.tmpQ);
+   349→    const flat = new THREE.Vector3(fwd.x, 0, fwd.z).normalize();
+   350→    const p = this.pos.clone().addScaledVector(flat, 9);
+   351→    const e = new Enemy('grunt', p); // exact placement, no spawn jitter
+   352→    this.enemies.push(e);
+   353→    this.world.scene.add(e.group);
+   354→    e.pinned = true;
+   355→    e.alert();
+   356→    return [Math.round(p.x * 10) / 10, Math.round(p.z * 10) / 10];
+   357→  }
+   358→
+   359→  private setPhase(p: GamePhase) {
+   360→    this.phase = p;
+   361→    this.events.onPhase(p);
+   362→  }
+   363→
+   364→  private resetRun() {
+   365→    // clear entities
+   366→    for (const e of this.enemies) {
+   367→      this.world.scene.remove(e.group);
+   368→      e.dispose();
+   369→    }
+   370→    this.enemies.length = 0;
+   371→    if (this.boss) {
+   372→      this.world.scene.remove(this.boss.group);
+   373→      this.boss.dispose();
+   374→      this.boss = null;
+   375→    }
+   376→    for (const p of this.pickups) {
+   377→      this.world.scene.remove(p.group);
+   378→      p.dispose();
+   379→    }
+   380→    this.pickups.length = 0;
+   381→    this.respawnQueue.length = 0;
+   382→    this.tracers.reset();
+   383→    this.impacts.reset();
+   384→
+   385→    // player
+   386→    this.pos.set(0, 0, 96);
+   387→    this.vel.set(0, 0, 0);
+   388→    this.yaw = 0;
+   389→    this.pitch = 0;
+   390→    this.hp = 100;
+   391→    this.crouching = false;
+   392→    this.sprinting = false;
+   393→    this.deathT = 0;
+   394→    this.fireHeld = false;
+   395→    this.adsHeld = false;
+   396→    this.lastDamageT = -99;
+   397→
+   398→    // run state
+   399→    this.timeAlive = 0;
+   400→    this.score = 0;
+   401→    this.kills = 0;
+   402→    this.bossKills = 0;
+   403→    this.bossTimer = 70;
+   404→    this.bossBanner = false;
+   405→    this.pityDrop = false;
+   406→
+   407→    this.weapon.reset(true);
+   408→    this.spawnInitialEnemies();
+   409→    this.events.onCenterMsg('OPERATION SANDSTORM', 'Eliminate all hostiles. Boss inbound soon.');
+   410→  }
+   411→
+   412→  private spawnInitialEnemies() {
+   413→    const pts = this.world.spawnPoints.filter(
+   414→      (p) => p.distanceTo(this.pos) > 32
+   415→    );
+   416→    for (let i = 0; i < 6; i++) {
+   417→      const p = pts[Math.floor(Math.random() * pts.length)] ?? this.world.spawnPoints[0];
+   418→      this.spawnEnemy('grunt', p);
+   419→    }
+   420→  }
+   421→
+   422→  // ------------------------------------------------------------------ spawns
+   423→
+   424→  private pickKind(): EnemyKind {
+   425→    const r = Math.random();
+   426→    if (this.sniperUnlocked && r < 0.16) return 'sniper';
+   427→    if (this.heavyUnlocked && r < 0.42) return 'heavy';
+   428→    return 'grunt';
+   429→  }
+   430→
+   431→  private get enemyCap(): number {
+   432→    return Math.min(13, 7 + this.bossKills * 2);
+   433→  }
+   434→
+   435→  private spawnEnemy(kind: EnemyKind, at?: THREE.Vector3): Enemy {
+   436→    let p = at;
+   437→    if (!p) {
+   438→      const far = this.world.spawnPoints.filter((s) => s.distanceTo(this.pos) > 26);
+   439→      p = far[Math.floor(Math.random() * far.length)] ?? this.world.spawnPoints[0];
+   440→    }
+   441→    const e = new Enemy(kind, p.clone().add(new THREE.Vector3((Math.random() - 0.5) * 6, 0, (Math.random() - 0.5) * 6)));
+   442→    this.enemies.push(e);
+   443→    this.world.scene.add(e.group);
+   444→    return e;
+   445→  }
+   446→
+   447→  private spawnBoss() {
+   448→    const level = this.bossKills + 1;
+   449→    const kind: BossKind = this.bossKills % 2 === 0 ? 'JUGGERNAUT' : 'WARLORD';
+   450→    const far = this.world.spawnPoints.filter((s) => s.distanceTo(this.pos) > 45);
+   451→    const p = far[Math.floor(Math.random() * far.length)] ?? this.world.spawnPoints[0];
+   452→    this.boss = new Boss(kind, level, p);
+   453→    this.world.scene.add(this.boss.group);
+   454→    this.impacts.bossDust(p);
+   455→    this.sfx.bossSpawnRoar();
+   456→    this.events.onCenterMsg(`WARNING: ${kind} INBOUND`, `Threat Level ${level} — ${kind}`);
+   457→  }
+   458→
+   459→  private unlockNextThreat(): EnemyKind | null {
+   460→    if (!this.heavyUnlocked) {
+   461→      this.heavyUnlocked = true;
+   462→      return 'heavy';
+   463→    }
+   464→    if (!this.sniperUnlocked) {
+   465→      this.sniperUnlocked = true;
+   466→      return 'sniper';
+   467→    }
+   468→    return null;
+   469→  }
+   470→
+   471→  // ------------------------------------------------------------------ combat
+   472→
+   473→  private muzzleWorldPos(adsT: number, out: THREE.Vector3): THREE.Vector3 {
+   474→    const hip = this.tmpV1.set(0.16, -0.12, -0.6);
+   475→    const ads = this.tmpV2.set(0.0, -0.05, -0.62);
+   476→    const off = hip.lerp(ads, adsT);
+   477→    this.camera.updateMatrixWorld();
+   478→    return out.copy(off).applyMatrix4(this.camera.matrixWorld);
+   479→  }
+   480→
+   481→  private onPlayerFire(spread: number, adsT: number) {
+   482→    this.muzzleWorldPos(adsT, this.tmpV1);
+   483→    const muzzle = this.tmpV1.clone();
+   484→    this.muzzles.flash(muzzle, 30);
+   485→
+   486→    // direction with spread
+   487→    this.camera.getWorldQuaternion(this.tmpQ);
+   488→    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.tmpQ);
+   489→    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.tmpQ);
+   490→    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.tmpQ);
+   491→    const g = () => (Math.random() + Math.random() - 1) * 0.5;
+   492→    const dir = fwd
+   493→      .clone()
+   494→      .addScaledVector(right, g() * 2 * spread)
+   495→      .addScaledVector(up, g() * 2 * spread)
+   496→      .normalize();
+   497→
+   498→    const origin = new THREE.Vector3();
+   499→    this.camera.getWorldPosition(origin);
+   500→    const MAXD = 220;
+   501→
+   502→    // find nearest hit: world / enemies / boss
+   503→    let bestDist = MAXD;
+   504→    let hitEnemy: Enemy | null = null;
+   505→    let hitBoss = false;
+   506→    let hitHead = false;
+   507→
+   508→    const wh = this.world.raycast(origin, dir, MAXD);
+   509→    if (wh) bestDist = wh.dist;
+   510→
+   511→    for (const e of this.enemies) {
+   512→      if (!e.isAlive) continue;
+   513→      const h = e.hitTest(origin, dir, bestDist);
+   514→      if (h) {
+   515→        bestDist = h.dist;
+   516→        hitEnemy = e;
+   517→        hitBoss = false;
+   518→        hitHead = h.head;
+   519→      }
+   520→    }
+   521→    if (this.boss && this.boss.isAlive) {
+   522→      const h = this.boss.hitTest(origin, dir, bestDist);
+   523→      if (h) {
+   524→        bestDist = h.dist;
+   525→        hitEnemy = null;
+   526→        hitBoss = true;
+   527→        hitHead = h.head;
+   528→      }
+   529→    }
+   530→
+   531→    const endPoint = origin.clone().addScaledVector(dir, bestDist);
+   532→    this.tracers.spawn(muzzle, endPoint);
+   533→
+   534→    if (wh && bestDist === wh.dist && !hitEnemy && !hitBoss) {
+   535→      this.impacts.dust(wh.point.clone().addScaledVector(dir, -0.05));
+   536→      this.impacts.sparks(wh.point.clone().addScaledVector(dir, -0.08));
+   537→    } else if (hitEnemy || hitBoss) {
+   538→      this.impacts.blood(endPoint);
+   539→      const baseDmg = 34;
+   540→      const dmg = hitHead ? baseDmg * 2 : baseDmg;
+   541→      if (hitEnemy) {
+   542→        const killed = hitEnemy.takeDamage(dmg, hitHead);
+   543→        this.sfx.hitmarker(killed, hitHead);
+   544→        this.events.onHitmarker(hitHead, killed);
+   545→        if (killed) this.onEnemyKilled(hitEnemy, hitHead);
+   546→      } else if (this.boss) {
+   547→        const killed = this.boss.takeDamage(dmg, hitHead);
+   548→        this.sfx.hitmarker(killed, hitHead);
+   549→        this.events.onHitmarker(hitHead, killed);
+   550→        if (killed) this.onBossKilled();
+   551→      }
+   552→    }
+   553→
+   554→    // gunfire alerts nearby enemies
+   555→    for (const e of this.enemies) {
+   556→      if (e.isAlive && e.position.distanceTo(this.pos) < 42) e.alert();
+   557→    }
+   558→  }
+   559→
+   560→  private onEnemyKilled(e: Enemy, head: boolean) {
+   561→    this.kills++;
+   562→    this.score += e.stats.score + (head ? 50 : 0);
+   563→    const dist = e.position.distanceTo(this.pos);
+   564→    this.sfx.enemyDeath(dist);
+   565→    this.events.onKillFeed(`${e.kindName()} eliminated${head ? ' — HEADSHOT' : ''}`, head);
+   566→    this.rollDrops(e.position, e.stats.ammoDrop, e.stats.healthDrop);
+   567→
+   568→    // respawn — but NOT always (55% chance)
+   569→    const aliveCount = this.enemies.filter((x) => x.isAlive).length;
+   570→    if (Math.random() < 0.55 && aliveCount - 1 + this.respawnQueue.length < this.enemyCap) {
+   571→      this.respawnQueue.push({ t: 4 + Math.random() * 4, kind: this.pickKind() });
+   572→    }
+   573→  }
+   574→
+   575→  private onBossKilled() {
+   576→    if (!this.boss) return;
+   577→    const boss = this.boss;
+   578→    this.kills++;
+   579→    this.bossKills++;
+   580→    this.score += boss.profile.score + (boss.level - 1) * 250;
+   581→    this.sfx.bossDeath();
+   582→    this.impacts.bossDust(boss.position);
+   583→    this.events.onKillFeed(`${boss.kind} (Lv.${boss.level}) ELIMINATED`, false);
+   584→    this.events.onCenterMsg('BOSS ELIMINATED', `+${boss.profile.score + (boss.level - 1) * 250} PTS`);
+   585→
+   586→    // boss always drops supplies
+   587→    this.rollDrops(boss.position, 1, 1);
+   588→
+   589→    // boss death => another kind of enemy joins the fight
+   590→    const unlocked = this.unlockNextThreat();
+   591→    if (unlocked) {
+   592→      const name = unlocked === 'heavy' ? 'JUGGERNAUT HEAVIES' : 'OPFOR MARKSMEN';
+   593→      this.events.onCenterMsg('NEW HOSTILE VARIANT DETECTED', `${name} are joining the battlefield`);
+   594→      for (let i = 0; i < 2; i++) this.spawnEnemy(unlocked);
+   595→    }
+   596→    this.boss = null;
+   597→    this.bossTimer = 34;
+   598→    this.bossBanner = false;
+   599→    void boss;
+   600→  }
+   601→
+   602→  private rollDrops(pos: THREE.Vector3, ammoChance: number, healthChance: number) {
+   603→    const ammoC = this.pityDrop ? Math.min(0.9, ammoChance * 2.2) : ammoChance;
+   604→    if (Math.random() < ammoC) {
+   605→      this.spawnPickup('ammo', pos);
+   606→    }
+   607→    if (Math.random() < healthChance) {
+   608→      this.spawnPickup('health', pos);
+   609→    }
+   610→  }
+   611→
+   612→  private spawnPickup(kind: PickupKind, at: THREE.Vector3) {
+   613→    const p = new Pickup(
+   614→      kind,
+   615→      at.clone().add(new THREE.Vector3((Math.random() - 0.5) * 1.2, 0, (Math.random() - 0.5) * 1.2))
+   616→    );
+   617→    this.pickups.push(p);
+   618→    this.world.scene.add(p.group);
+   619→  }
+   620→
+   621→  // ------------------------------------------------------------ player logic
+   622→
+   623→  private applyDamage(dmg: number, fromPos: THREE.Vector3, killer: string) {
+   624→    if (this.phase !== 'playing' || this.hp <= 0) return;
+   625→    this.hp -= dmg;
+   626→    this.lastDamageT = this.time;
+   627→    this.sfx.playerHurt();
+   628→    // direction of attacker relative to view
+   629→    const dx = fromPos.x - this.pos.x;
+   630→    const dz = fromPos.z - this.pos.z;
+   631→    const worldAng = Math.atan2(dx, -dz);
+   632→    let rel = ((worldAng - -this.yaw) * 180) / Math.PI;
+   633→    rel = ((rel % 360) + 360) % 360;
+   634→    this.events.onDamageFrom(rel);
+   635→    if (this.hp <= 0) {
+   636→      this.hp = 0;
+   637→      this.killedBy = killer;
+   638→      this.die();
+   639→    }
+   640→  }
+   641→
+   642→  private die() {
+   643→    this.deathCount++;
+   644→    // dying unlocks the next variant too — new kind of enemy after each death
+   645→    this.unlockNextThreat();
+   646→    this.sfx.bossDeath();
+   647→    this.setPhase('dead');
+   648→    this.deathT = 0;
+   649→    if (document.pointerLockElement) document.exitPointerLock();
+   650→    if (this.score > this.best) {
+   651→      this.best = this.score;
+   652→      try {
+   653→        localStorage.setItem('sandstorm_best', String(this.best));
+   654→      } catch {
+   655→        /* ignore */
+   656→      }
+   657→    }
+   658→    const stats: DeathStats = {
+   659→      score: this.score,
+   660→      kills: this.kills,
+   661→      timeAlive: this.timeAlive,
+   662→      best: this.best,
+   663→      killedBy: this.killedBy,
+   664→      bossKills: this.bossKills,
+   665→    };
+   666→    window.setTimeout(() => {
+   667→      if (!this.disposed) this.events.onDeathStats(stats);
+   668→    }, 1100);
+   669→  }
+   670→
+   671→  private updatePlayer(dt: number) {
+   672→    // --- desired direction
+   673→    const fwdKey = this.keys.has('KeyW') ? 1 : 0;
+   674→    const backKey = this.keys.has('KeyS') ? 1 : 0;
+   675→    const leftKey = this.keys.has('KeyA') ? 1 : 0;
+   676→    const rightKey = this.keys.has('KeyD') ? 1 : 0;
+   677→    const moveZ = fwdKey - backKey;
+   678→    const moveX = rightKey - leftKey;
+   679→    const moving = moveZ !== 0 || moveX !== 0;
+   680→
+   681→    const wantCrouch = this.keys.has('KeyC') || this.keys.has('ControlLeft');
+   682→    this.crouching = wantCrouch && this.onGround;
+   683→    const wantSprint =
+   684→      this.keys.has('ShiftLeft') &&
+   685→      moveZ > 0 &&
+   686→      !this.crouching &&
+   687→      !this.adsHeld &&
+   688→      !this.fireHeld &&
+   689→      this.onGround;
+   690→    this.sprinting = wantSprint && moving;
+   691→
+   692→    const speed = this.crouching
+   693→      ? CROUCH_SPEED
+   694→      : this.sprinting
+   695→        ? SPRINT_SPEED
+   696→        : this.weapon.adsT > 0.5
+   697→          ? WALK_SPEED * 0.62
+   698→          : WALK_SPEED;
+   699→
+   700→    // direction in world space
+   701→    const sinY = Math.sin(this.yaw);
+   702→    const cosY = Math.cos(this.yaw);
+   703→    let dx = moveX * cosY - moveZ * sinY;
+   704→    let dz = -moveX * sinY - moveZ * cosY;
+   705→    const len = Math.hypot(dx, dz);
+   706→    if (len > 0) {
+   707→      dx /= len;
+   708→      dz /= len;
+   709→    }
+   710→
+   711→    // acceleration / friction
+   712→    const accel = this.onGround ? 46 : 12;
+   713→    const targetVx = dx * speed;
+   714→    const targetVz = dz * speed;
+   715→    this.vel.x += (targetVx - this.vel.x) * Math.min(1, accel * dt * 0.24);
+   716→    this.vel.z += (targetVz - this.vel.z) * Math.min(1, accel * dt * 0.24);
+   717→    if (!moving && this.onGround) {
+   718→      const fr = Math.exp(-dt * 11);
+   719→      this.vel.x *= fr;
+   720→      this.vel.z *= fr;
+   721→    }
+   722→
+   723→    // jump & gravity
+   724→    if (this.keys.has('Space') && this.onGround) {
+   725→      this.vel.y = JUMP_V;
+   726→      this.onGround = false;
+   727→    }
+   728→    this.vel.y -= GRAVITY * dt;
+   729→
+   730→    // integrate + collide
+   731→    const next = this.tmpV1.set(this.pos.x + this.vel.x * dt, this.pos.y, this.pos.z + this.vel.z * dt);
+   732→    this.world.resolveCircle(next, PLAYER_RADIUS, 1.75);
+   733→    this.pos.x = next.x;
+   734→    this.pos.z = next.z;
+   735→    this.pos.y += this.vel.y * dt;
+   736→
+   737→    const ground = this.world.groundHeightAt(this.pos.x, this.pos.z, this.pos.y);
+   738→    if (this.pos.y <= ground + 0.001) {
+   739→      if (!this.onGround && this.vel.y < -3) this.sfx.jumpLand(this.vel.y < -9);
+   740→      this.pos.y = ground;
+   741→      this.vel.y = 0;
+   742→      this.onGround = true;
+   743→    } else if (this.pos.y > ground + 0.05) {
+   744→      this.onGround = false;
+   745→    }
+   746→
+   747→    // footsteps
+   748→    const hSpeed = Math.hypot(this.vel.x, this.vel.z);
+   749→    if (this.onGround && hSpeed > 0.8) {
+   750→      this.stepDist += hSpeed * dt;
+   751→      const stride = this.sprinting ? 2.6 : 2.0;
+   752→      if (this.stepDist > stride) {
+   753→        this.stepDist = 0;
+   754→        this.sfx.footstep(this.sprinting);
+   755→      }
+   756→    }
+   757→
+   758→    // health regen (CoD style)
+   759→    if (this.time - this.lastDamageT > 4.5 && this.hp < 100) {
+   760→      this.hp = Math.min(100, this.hp + 24 * dt);
+   761→    }
+   762→    if (this.hp < 35) {
+   763→      this.heartT -= dt;
+   764→      if (this.heartT <= 0) {
+   765→        this.heartT = 0.95;
+   766→        this.sfx.heartbeat();
+   767→      }
+   768→    }
+   769→
+   770→    // camera compose
+   771→    const targetEye = this.crouching ? EYE_CROUCH : EYE_STAND;
+   772→    this.eyeH += (targetEye - this.eyeH) * Math.min(1, dt * 10);
+   773→    this.bobPhase += dt * hSpeed * 1.6;
+   774→    const bobAmp = Math.min(0.045, hSpeed * 0.006) * (1 - this.weapon.adsT * 0.8);
+   775→    const bobY = Math.abs(Math.sin(this.bobPhase * 3.1)) * bobAmp;
+   776→    const bobX = Math.cos(this.bobPhase * 3.1) * bobAmp * 0.6;
+   777→
+   778→    this.yawObj.position.set(this.pos.x + bobX * cosY, this.pos.y + this.eyeH + bobY, this.pos.z - bobX * sinY);
+   779→    this.yawObj.rotation.y = this.yaw;
+   780→    this.pitchObj.rotation.x = this.pitch + this.weapon.recoilPitch;
+   781→    this.camera.rotation.z = this.weapon.recoilYaw * 0.35;
+   782→
+   783→    // FOV
+   784→    const targetFov = this.weapon.adsT > 0.01
+   785→      ? THREE.MathUtils.lerp(BASE_FOV, ADS_FOV, this.weapon.adsT)
+   786→      : this.sprinting
+   787→        ? SPRINT_FOV
+   788→        : BASE_FOV;
+   789→    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+   790→      this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 12);
+   791→      this.camera.updateProjectionMatrix();
+   792→    }
+   793→  }
+   794→
+   795→  // ------------------------------------------------------------- main update
+   796→
+   797→  private update(dt: number) {
+   798→    this.time += dt;
+   799→
+   800→    if (this.phase === 'playing') {
+   801→      this.timeAlive += dt;
+   802→      this.updatePlayer(dt);
+   803→
+   804→      // weapon
+   805→      const hSpeed = Math.hypot(this.vel.x, this.vel.z);
+   806→      this.weapon.update(dt, {
+   807→        adsHeld: this.adsHeld,
+   808→        fireHeld: this.fireHeld,
+   809→        moveSpeed: Math.min(1, hSpeed / WALK_SPEED),
+   810→        sprinting: this.sprinting,
+   811→        crouching: this.crouching,
+   812→        onGround: this.onGround,
+   813→        lookDX: this.lookDX,
+   814→        lookDY: this.lookDY,
+   815→        reloadPressed: this.reloadQueued,
+   816→      });
+   817→      this.reloadQueued = false;
+   818→      this.lookDX = 0;
+   819→      this.lookDY = 0;
+   820→
+   821→      // entities
+   822→      const ctx: CombatCtx = {
+   823→        playerPos: this.tmpV2.set(this.pos.x, this.pos.y + this.eyeH - 0.25, this.pos.z),
+   824→        playerAlive: true,
+   825→        world: this.world,
+   826→        sfx: this.sfx,
+   827→        spawnTracer: (from, to, variant) => this.tracers.spawn(from, to, variant),
+   828→        muzzleFlash: (p) => this.muzzles.flash(p, 22),
+   829→        damagePlayer: (dmg, fromPos, killer) => this.applyDamage(dmg, fromPos, killer),
+   830→        firePing: (ang, big) => this.events.onFirePing(ang, big),
+   831→        time: this.time,
+   832→      };
+   833→
+   834→      for (let i = this.enemies.length - 1; i >= 0; i--) {
+   835→        const e = this.enemies[i];
+   836→        e.update(dt, ctx);
+   837→        // separation so they don't stack
+   838→        for (let j = i - 1; j >= 0; j--) {
+   839→          const o = this.enemies[j];
+   840→          if (!o.isAlive || !e.isAlive) continue;
+   841→          const ddx = e.position.x - o.position.x;
+   842→          const ddz = e.position.z - o.position.z;
+   843→          const dd = Math.hypot(ddx, ddz);
+   844→          if (dd < 0.9 && dd > 0.001) {
+   845→            const push = ((0.9 - dd) / 2) * dt * 6;
+   846→            e.position.x += (ddx / dd) * push;
+   847→            e.position.z += (ddz / dd) * push;
+   848→            o.position.x -= (ddx / dd) * push;
+   849→            o.position.z -= (ddz / dd) * push;
+   850→          }
+   851→        }
+   852→        if (e.removeMe) {
+   853→          this.world.scene.remove(e.group);
+   854→          e.dispose();
+   855→          this.enemies.splice(i, 1);
+   856→        }
+   857→      }
+   858→
+   859→      if (this.boss) {
+   860→        this.boss.update(dt, ctx);
+   861→        if (this.boss.removeMe) {
+   862→          this.world.scene.remove(this.boss.group);
+   863→          this.boss.dispose();
+   864→          this.boss = null;
+   865→        }
+   866→      }
+   867→
+   868→      // pickups
+   869→      for (let i = this.pickups.length - 1; i >= 0; i--) {
+   870→        const p = this.pickups[i];
+   871→        p.update(dt);
+   872→        const dxz = Math.hypot(p.pos.x - this.pos.x, p.pos.z - this.pos.z);
+   873→        if (dxz < 1.7 && this.onGroundish()) {
+   874→          if (p.kind === 'ammo') {
+   875→            this.weapon.addReserve(90);
+   876→            this.sfx.pickup('ammo');
+   877→            this.events.onCenterMsg('AMMO RESUPPLY', '+90 reserve 5.56mm');
+   878→            this.pityDrop = false;
+   879→          } else {
+   880→            this.hp = Math.min(100, this.hp + 35);
+   881→            this.sfx.pickup('health');
+   882→            this.events.onCenterMsg('MEDKIT', '+35 health');
+   883→          }
+   884→          p.removeMe = true;
+   885→        }
+   886→        if (p.removeMe) {
+   887→          this.world.scene.remove(p.group);
+   888→          p.dispose();
+   889→          this.pickups.splice(i, 1);
+   890→        }
+   891→      }
+   892→
+   893→      // respawn queue
+   894→      for (let i = this.respawnQueue.length - 1; i >= 0; i--) {
+   895→        const q = this.respawnQueue[i];
+   896→        q.t -= dt;
+   897→        if (q.t <= 0) {
+   898→          this.respawnQueue.splice(i, 1);
+   899→          const alive = this.enemies.filter((x) => x.isAlive).length;
+   900→          if (alive < this.enemyCap) this.spawnEnemy(q.kind);
+   901→        }
+   902→      }
+   903→
+   904→      // boss scheduling
+   905→      if (!this.boss) {
+   906→        this.bossTimer -= dt;
+   907→        if (this.bossTimer <= 5 && !this.bossBanner) {
+   908→          this.bossBanner = true;
+   909→          this.sfx.alertPing();
+   910→          this.events.onCenterMsg('WARNING', 'A high-value target is approaching...');
+   911→        }
+   912→        if (this.bossTimer <= 0) {
+   913→          this.bossTimer = 9999;
+   914→          this.spawnBoss();
+   915→        }
+   916→      }
+   917→
+   918→      // ammo pity: nearly dry => better drop odds
+   919→      if (this.weapon.ammo + this.weapon.reserve < 18) this.pityDrop = true;
+   920→
+   921→      this.world.update(dt);
+   922→      this.world.trackSun(this.pos);
+   923→    } else if (this.phase === 'dead') {
+   924→      // death cam: slump to the ground
+   925→      this.deathT += dt;
+   926→      const p = Math.min(1, this.deathT / 1.1);
+   927→      const e = 1 - Math.pow(1 - p, 3);
+   928→      this.yawObj.position.set(this.pos.x, this.pos.y + THREE.MathUtils.lerp(this.eyeH, 0.5, e), this.pos.z);
+   929→      this.yawObj.rotation.y = this.yaw;
+   930→      this.pitchObj.rotation.x = this.pitch + e * 0.35;
+   931→      this.camera.rotation.z = e * 0.5;
+   932→    }
+   933→
+   934→    // fx always tick (so death tracers finish)
+   935→    this.tracers.update(dt);
+   936→    this.impacts.update(dt);
+   937→    this.muzzles.update(dt);
+   938→  }
+   939→
+   940→  private onGroundish(): boolean {
+   941→    return this.pos.y < 0.6;
+   942→  }
+   943→
+   944→  // -------------------------------------------------------------------- HUD
+   945→
+   946→  private emitHud() {
+   947→    const radar: RadarDot[] = [];
+   948→    for (const e of this.enemies) {
+   949→      if (!e.isAlive) continue;
+   950→      if (Math.abs(e.position.x - this.pos.x) > 52 || Math.abs(e.position.z - this.pos.z) > 52) continue;
+   951→      radar.push({ dx: e.position.x - this.pos.x, dz: e.position.z - this.pos.z, kind: e.kind });
+   952→    }
+   953→    if (this.boss && this.boss.isAlive) {
+   954→      radar.push({ dx: this.boss.position.x - this.pos.x, dz: this.boss.position.z - this.pos.z, kind: 'boss' });
+   955→    }
+   956→    for (const p of this.pickups) {
+   957→      if (Math.abs(p.pos.x - this.pos.x) > 52 || Math.abs(p.pos.z - this.pos.z) > 52) continue;
+   958→      radar.push({ dx: p.pos.x - this.pos.x, dz: p.pos.z - this.pos.z, kind: p.kind });
+   959→    }
+   960→
+   961→    const yawDeg = ((-this.yaw * 180) / Math.PI % 360 + 360) % 360;
+   962→    const hurt = Math.max(0, 1 - (this.time - this.lastDamageT) / 0.8);
+   963→
+   964→    this.events.onHud({
+   965→      hp: Math.round(this.hp),
+   966→      ammo: this.weapon.ammo,
+   967→      reserve: this.weapon.reserve,
+   968→      reloading: this.weapon.reloading,
+   969→      reloadPct: this.weapon.reloadPct,
+   970→      score: this.score,
+   971→      kills: this.kills,
+   972→      timeAlive: this.timeAlive,
+   973→      bossActive: !!this.boss && this.boss.isAlive,
+   974→      bossName: this.boss ? `${this.boss.kind}  LV.${this.boss.level}` : '',
+   975→      bossHp: this.boss ? Math.max(0, this.boss.hp) : 0,
+   976→      bossMaxHp: this.boss ? this.boss.maxHp : 1,
+   977→      crosshairGap: THREE.MathUtils.lerp(5, 0, this.weapon.adsT) + this.weapon.currentSpread * 620,
+   978→      ads: this.weapon.adsT > 0.6,
+   979→      sprint: this.sprinting,
+   980→      radar,
+   981→      yawDeg,
+   982→      enemiesAlive: this.enemies.filter((e) => e.isAlive).length + (this.boss ? 1 : 0),
+   983→      threatLevel: this.bossKills + 1,
+   984→      lowAmmo: this.weapon.ammo + this.weapon.reserve < 45,
+   985→      hurtFlash: hurt,
+   986→      lowHp: this.hp < 35,
+   987→      muted: this.sfx.isMuted,
+   988→    });
+   989→  }
+   990→
+   991→  // ------------------------------------------------------------------- loop
+   992→
+   993→  private loop = () => {
+   994→    if (this.disposed) return;
+   995→    this.raf = requestAnimationFrame(this.loop);
+   996→    const dt = Math.min(0.05, this.clock.getDelta());
+   997→    if (this.phase === 'paused') {
+   998→      this.render();
+   999→      return;
+  1000→    }
+  1001→    this.update(dt);
+  1002→    this.hudAccum += dt;
+  1003→    if (this.hudAccum > 0.1) {
+  1004→      this.hudAccum = 0;
+  1005→      this.emitHud();
+  1006→    }
+  1007→    this.render();
+  1008→  };
+  1009→
+  1010→  private render() {
+  1011→    this.renderer.clear();
+  1012→    this.renderer.render(this.world.scene, this.camera);
+  1013→    this.renderer.clearDepth();
+  1014→    this.renderer.render(this.weapon.scene, this.weapon.camera);
+  1015→  }
+  1016→
+  1017→  private onResize() {
+  1018→    const w = this.container.clientWidth;
+  1019→    const h = this.container.clientHeight;
+  1020→    this.renderer.setSize(w, h);
+  1021→    this.camera.aspect = this.aspect();
+  1022→    this.camera.updateProjectionMatrix();
+  1023→    this.weapon.resize(this.aspect());
+  1024→  }
+  1025→
+  1026→  dispose() {
+  1027→    this.disposed = true;
+  1028→    cancelAnimationFrame(this.raf);
+  1029→    window.removeEventListener('keydown', this.onKeyDown);
+  1030→    window.removeEventListener('keyup', this.onKeyUp);
+  1031→    window.removeEventListener('mousedown', this.onMouseDown);
+  1032→    window.removeEventListener('mouseup', this.onMouseUp);
+  1033→    window.removeEventListener('mousemove', this.onMouseMove);
+  1034→    window.removeEventListener('contextmenu', this.onContext);
+  1035→    document.removeEventListener('pointerlockchange', this.onPointerLockChange);
+  1036→    window.removeEventListener('blur', this.onWindowBlur);
+  1037→    window.removeEventListener('resize', this.onResizeEvt);
+  1038→    this.sfx.dispose();
+  1039→    this.weapon.dispose();
+  1040→    this.renderer.dispose();
+  1041→    if (this.renderer.domElement.parentElement === this.container) {
+  1042→      this.container.removeChild(this.renderer.domElement);
+  1043→    }
+  1044→  }
+  1045→}
+  1046→
