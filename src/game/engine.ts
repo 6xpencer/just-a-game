@@ -302,6 +302,12 @@ export class Game {
   // immersive mode: fullscreen + keyboard lock (Ctrl+W can't close the tab mid-fight)
   private immersive = false;
 
+  // touch / mobile control surface
+  private touchMode = false;
+  private touchMoveX = 0;
+  private touchMoveZ = 0;
+  private jumpQueued = false;
+
   private tmpV1 = new THREE.Vector3();
   private tmpV2 = new THREE.Vector3();
   private tmpQ = new THREE.Quaternion();
@@ -402,6 +408,8 @@ export class Game {
   };
 
   private onMouseDown = (e: MouseEvent) => {
+    // touch devices never pointer-lock — firing/aiming is driven by HUD buttons
+    if (this.touchMode) return;
     // click-to-recapture the mouse (e.g. right after an MP deploy)
     if (this.phase === 'playing' && !this.isLocked()) {
       this.requestLock();
@@ -653,11 +661,82 @@ export class Game {
     // every deploy / resume / re-engage funnels through here, so this is the
     // single point where immersive fullscreen + keyboard lock gets armed
     void this.enterImmersive();
+    if (this.touchMode) return; // touch devices: no pointer lock, HUD buttons drive input
     if (!this.isLocked()) {
       const el = this.renderer.domElement;
       const p = el.requestPointerLock() as unknown as Promise<void> | undefined;
       if (p && typeof p.catch === 'function') p.catch(() => undefined);
     }
+  }
+
+  // --------------------------------------------------------- touch controls
+
+  /** Coarse-pointer devices: skip pointer lock, look via addLook, HUD buttons. */
+  enableTouchMode() {
+    this.touchMode = true;
+  }
+
+  get isTouchMode() {
+    return this.touchMode;
+  }
+
+  /** Analog joystick (-1..1). z = forward(+)/back, x = right(+)/left. */
+  setMoveAxis(x: number, z: number) {
+    this.touchMoveX = THREE.MathUtils.clamp(x, -1, 1);
+    this.touchMoveZ = THREE.MathUtils.clamp(z, -1, 1);
+  }
+
+  setFireHeld(v: boolean) {
+    this.fireHeld = v;
+  }
+
+  setAdsHeld(v: boolean) {
+    this.adsHeld = v;
+  }
+
+  /** Camera look from a touch drag (pixel deltas). */
+  addLook(dxPx: number, dyPx: number) {
+    if (this.phase !== 'playing') return;
+    const adsMul = THREE.MathUtils.lerp(1, 0.55, this.weapon.adsT);
+    const s = 0.0021 * this.sensitivity * adsMul * 1.45; // touch needs a touch more
+    this.yaw -= dxPx * s;
+    this.pitch -= dyPx * s * (this.invertY ? -1 : 1);
+    this.pitch = THREE.MathUtils.clamp(this.pitch, -1.45, 1.45);
+  }
+
+  setSprint(v: boolean) {
+    if (v) this.keys.add('ShiftLeft');
+    else this.keys.delete('ShiftLeft');
+  }
+
+  setCrouch(v: boolean) {
+    if (v) this.keys.add('KeyC');
+    else this.keys.delete('KeyC');
+  }
+
+  /** Buffered jump — consumed on the next grounded frame (jump buffering). */
+  queueJump() {
+    this.jumpQueued = true;
+  }
+
+  queueReload() {
+    this.reloadQueued = true;
+  }
+
+  selectSlot(i: number) {
+    if (this.phase === 'playing') this.weapon.switchTo(i);
+  }
+
+  /** Hold-to-show team scoreboard (TAB equivalent). */
+  setScoreboard(v: boolean) {
+    this.scoreboardOpen = v;
+  }
+
+  /** Mobile pause button (no ESC on touch). */
+  pauseGame() {
+    if (this.phase !== 'playing') return;
+    this.setPhase('paused');
+    this.dropImmersive();
   }
 
   /** Live-apply the settings menu (called on every change). */
@@ -2091,25 +2170,26 @@ export class Game {
   }
 
   private updatePlayer(dt: number) {
-    // --- desired direction
-    const fwdKey = this.keys.has('KeyW') ? 1 : 0;
-    const backKey = this.keys.has('KeyS') ? 1 : 0;
-    const leftKey = this.keys.has('KeyA') ? 1 : 0;
-    const rightKey = this.keys.has('KeyD') ? 1 : 0;
-    const moveZ = fwdKey - backKey;
-    const moveX = rightKey - leftKey;
+    // --- desired direction (keyboard keys OR analog touch stick)
+    const kz = (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0);
+    const kx = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
+    const stickZ = Math.abs(this.touchMoveZ) > 0.14 ? this.touchMoveZ : 0;
+    const stickX = Math.abs(this.touchMoveX) > 0.14 ? this.touchMoveX : 0;
+    const moveZ = stickZ !== 0 ? stickZ : kz;
+    const moveX = stickX !== 0 ? stickX : kx;
+    const stickMag = Math.min(1, Math.hypot(stickX, stickZ));
     const moving = moveZ !== 0 || moveX !== 0;
 
     const wantCrouch = this.keys.has('KeyC') || this.keys.has('ControlLeft');
     this.crouching = wantCrouch && this.onGround;
     const wantSprint =
       this.keys.has('ShiftLeft') &&
-      moveZ > 0 &&
+      moveZ > 0.4 &&
       !this.crouching &&
       !this.adsHeld &&
       !this.fireHeld &&
       this.onGround;
-    this.sprinting = wantSprint && moving;
+    this.sprinting = wantSprint && moving && stickMag > 0.55;
 
     const speed = (this.crouching
       ? CROUCH_SPEED
@@ -2130,10 +2210,10 @@ export class Game {
       dz /= len;
     }
 
-    // acceleration / friction
+    // acceleration / friction (analog stick scales the speed)
     const accel = this.onGround ? 46 : 12;
-    const targetVx = dx * speed;
-    const targetVz = dz * speed;
+    const targetVx = dx * speed * stickMag;
+    const targetVz = dz * speed * stickMag;
     this.vel.x += (targetVx - this.vel.x) * Math.min(1, accel * dt * 0.24);
     this.vel.z += (targetVz - this.vel.z) * Math.min(1, accel * dt * 0.24);
     if (!moving && this.onGround) {
@@ -2142,10 +2222,13 @@ export class Game {
       this.vel.z *= fr;
     }
 
-    // jump & gravity
-    if (this.keys.has('Space') && this.onGround) {
+    // jump & gravity (keyboard Space or buffered touch jump)
+    if ((this.keys.has('Space') || this.jumpQueued) && this.onGround) {
+      this.jumpQueued = false;
       this.vel.y = JUMP_V;
       this.onGround = false;
+    } else if (this.onGround) {
+      this.jumpQueued = false;
     }
     this.vel.y -= GRAVITY * dt;
 
@@ -2507,7 +2590,7 @@ export class Game {
       squadCode: this.squadCode,
       squad,
       respawnIn: this.respawnT > 0 ? this.respawnT : -1,
-      locked: this.isLocked(),
+      locked: this.isLocked() || this.touchMode,
       killedBy: this.killedBy,
       fps: Math.round(this.fpsSmooth),
       teamMode: this.netMode !== 'off',

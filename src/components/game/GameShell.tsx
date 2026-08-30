@@ -6,7 +6,7 @@
  * compass strip, minimap, kill feed, boss bar, damage indicators,
  * start / pause / death screens.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -315,6 +315,287 @@ function KillConfirm({
   );
 }
 
+// ---------------------------------------------------------- touch controls
+
+/** Round hold/tap button for coarse-pointer play (CoD Mobile style). */
+function TouchBtn({
+  label,
+  size,
+  onDown,
+  onUp,
+  tone = 'default',
+  className = '',
+  style,
+}: {
+  label: ReactNode;
+  size: number;
+  onDown?: () => void;
+  onUp?: () => void;
+  tone?: 'default' | 'fire' | 'ads' | 'active';
+  className?: string;
+  style?: CSSProperties;
+}) {
+  const [held, setHeld] = useState(false);
+  const toneCls =
+    tone === 'fire'
+      ? held
+        ? 'border-red-400 bg-red-500/45 text-white'
+        : 'border-red-400/60 bg-black/45 text-red-200'
+      : tone === 'ads'
+        ? held
+          ? 'border-amber-300 bg-amber-400/40 text-white'
+          : 'border-amber-300/60 bg-black/45 text-amber-200'
+        : held || tone === 'active'
+          ? 'border-white/70 bg-white/25 text-white'
+          : 'border-white/35 bg-black/45 text-white/85';
+  return (
+    <button
+      type="button"
+      style={{ width: size, height: size, touchAction: 'none', ...style }}
+      className={`pointer-events-auto flex select-none items-center justify-center rounded-full border-2 font-bold tracking-widest backdrop-blur-[2px] transition-colors ${toneCls} ${className}`}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          /* ignore */
+        }
+        setHeld(true);
+        onDown?.();
+      }}
+      onPointerUp={() => {
+        if (!held) return;
+        setHeld(false);
+        onUp?.();
+      }}
+      onPointerCancel={() => {
+        if (!held) return;
+        setHeld(false);
+        onUp?.();
+      }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {label}
+    </button>
+  );
+}
+
+/** Analog movement stick (left thumb). Fixed base, floating knob. */
+function TouchStick({ game }: { game: Game }) {
+  const baseRef = useRef<HTMLDivElement | null>(null);
+  const pidRef = useRef<number | null>(null);
+  const [knob, setKnob] = useState({ x: 0, y: 0 });
+  const SIZE = 128;
+
+  const apply = (e: ReactPointerEvent) => {
+    const el = baseRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    let dx = e.clientX - cx;
+    let dy = e.clientY - cy;
+    const max = r.width / 2;
+    const d = Math.hypot(dx, dy);
+    if (d > max) {
+      dx = (dx / d) * max;
+      dy = (dy / d) * max;
+    }
+    setKnob({ x: dx, y: dy });
+    game.setMoveAxis(dx / max, -dy / max); // screen-down = backward
+  };
+
+  const end = (e: ReactPointerEvent) => {
+    if (pidRef.current !== e.pointerId) return;
+    pidRef.current = null;
+    setKnob({ x: 0, y: 0 });
+    game.setMoveAxis(0, 0);
+  };
+
+  return (
+    <div
+      ref={baseRef}
+      className="pointer-events-auto absolute select-none rounded-full border-2 border-white/25 bg-black/30 backdrop-blur-[1px]"
+      style={{ width: SIZE, height: SIZE, left: 18, bottom: 18, touchAction: 'none' }}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        pidRef.current = e.pointerId;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          /* ignore */
+        }
+        apply(e);
+      }}
+      onPointerMove={(e) => {
+        if (pidRef.current === e.pointerId) apply(e);
+      }}
+      onPointerUp={end}
+      onPointerCancel={end}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <div
+        className="absolute rounded-full border-2 border-white/70 bg-white/25"
+        style={{
+          width: 54,
+          height: 54,
+          left: SIZE / 2 - 27 + knob.x,
+          top: SIZE / 2 - 27 + knob.y,
+        }}
+      />
+      <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[9px] tracking-[0.3em] text-white/35">
+        MOVE
+      </div>
+    </div>
+  );
+}
+
+/** Right-half drag surface for camera look (right thumb). */
+function TouchLook({ game }: { game: Game }) {
+  const pidRef = useRef<number | null>(null);
+  const last = useRef({ x: 0, y: 0 });
+  return (
+    <div
+      className="pointer-events-auto absolute bottom-0 right-0 top-0 w-[58%] select-none"
+      style={{ touchAction: 'none' }}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        pidRef.current = e.pointerId;
+        last.current = { x: e.clientX, y: e.clientY };
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          /* ignore */
+        }
+      }}
+      onPointerMove={(e) => {
+        if (pidRef.current !== e.pointerId) return;
+        const dx = e.clientX - last.current.x;
+        const dy = e.clientY - last.current.y;
+        last.current = { x: e.clientX, y: e.clientY };
+        game.addLook(dx, dy);
+      }}
+      onPointerUp={(e) => {
+        if (pidRef.current === e.pointerId) pidRef.current = null;
+      }}
+      onPointerCancel={(e) => {
+        if (pidRef.current === e.pointerId) pidRef.current = null;
+      }}
+      onContextMenu={(e) => e.preventDefault()}
+    />
+  );
+}
+
+/** Full touch control pad: stick, look area, fire/aim/move buttons. */
+function TouchControls({ game, hud }: { game: Game; hud: HudSnapshot }) {
+  const [crouched, setCrouched] = useState(false);
+  const slots: Array<{ i: number; label: string }> = [
+    { i: 0, label: '1' },
+    { i: 1, label: '2' },
+    { i: 2, label: '3' },
+  ];
+  return (
+    <div className="absolute inset-0" style={{ touchAction: 'none' }}>
+      <TouchLook game={game} />
+      <TouchStick game={game} />
+
+      {/* right cluster */}
+      <TouchBtn
+        label={<span className="text-sm">FIRE</span>}
+        size={86}
+        tone="fire"
+        className="absolute"
+        style={{ right: 16, bottom: 22 }}
+        onDown={() => game.setFireHeld(true)}
+        onUp={() => game.setFireHeld(false)}
+      />
+      <TouchBtn
+        label={<span className="text-xs">ADS</span>}
+        size={62}
+        tone="ads"
+        className="absolute"
+        style={{ right: 114, bottom: 30 }}
+        onDown={() => game.setAdsHeld(true)}
+        onUp={() => game.setAdsHeld(false)}
+      />
+      <TouchBtn
+        label={<span className="text-xs">JUMP</span>}
+        size={56}
+        className="absolute"
+        style={{ right: 22, bottom: 124 }}
+        onDown={() => game.queueJump()}
+      />
+      <TouchBtn
+        label={<span className="text-xs">CROUCH</span>}
+        size={56}
+        tone={crouched ? 'active' : 'default'}
+        className="absolute !text-[9px]"
+        style={{ right: 90, bottom: 108 }}
+        onDown={() => {
+          const next = !crouched;
+          setCrouched(next);
+          game.setCrouch(next);
+        }}
+      />
+      <TouchBtn
+        label={<span className="text-xs">R</span>}
+        size={50}
+        className="absolute"
+        style={{ right: 158, bottom: 96 }}
+        onDown={() => game.queueReload()}
+      />
+      {/* weapon slots */}
+      <div className="pointer-events-auto absolute flex gap-2" style={{ right: 22, bottom: 196 }}>
+        {slots.map((s) => (
+          <TouchBtn
+            key={s.i}
+            label={<span className="text-[11px]">{s.label}</span>}
+            size={42}
+            tone={hud.weaponSlot === s.i ? 'active' : 'default'}
+            onDown={() => game.selectSlot(s.i)}
+          />
+        ))}
+      </div>
+
+      {/* left cluster: sprint hold + second fire (dual-thumb shooting) */}
+      <TouchBtn
+        label={<span className="text-[10px]">SPRINT</span>}
+        size={54}
+        className="absolute !text-[8px]"
+        style={{ left: 20, bottom: 158 }}
+        onDown={() => game.setSprint(true)}
+        onUp={() => game.setSprint(false)}
+      />
+      <TouchBtn
+        label={<span className="text-[10px]">FIRE</span>}
+        size={60}
+        tone="fire"
+        className="absolute"
+        style={{ left: 20, bottom: 226 }}
+        onDown={() => game.setFireHeld(true)}
+        onUp={() => game.setFireHeld(false)}
+      />
+
+      {/* top-right utility: pause + hold scoreboard */}
+      <TouchBtn
+        label={<span className="text-[10px]">II</span>}
+        size={40}
+        className="absolute"
+        style={{ right: 10, top: 10 }}
+        onDown={() => game.pauseGame()}
+      />
+      <TouchBtn
+        label={<span className="text-[9px]">TAB</span>}
+        size={40}
+        className="absolute !text-[8px]"
+        style={{ right: 58, top: 10 }}
+        onDown={() => game.setScoreboard(true)}
+        onUp={() => game.setScoreboard(false)}
+      />
+    </div>
+  );
+}
+
 // ------------------------------------------------------------- ADS reticle
 
 /** Clean red-dot reticle drawn over the world while aiming (the 3D sight
@@ -604,6 +885,8 @@ export default function GameShell() {
   const [deathStats, setDeathStats] = useState<DeathStats | null>(null);
   const [best, setBest] = useState(0);
   const [muted, setMuted] = useState(false);
+  const [isTouchDevice, setIsTouchDevice] = useState(false);
+  const [portrait, setPortrait] = useState(false);
   const [matchEnd, setMatchEnd] = useState<MatchResult | null>(null);
 
   // settings (persisted + live-applied to the engine)
@@ -746,6 +1029,31 @@ export default function GameShell() {
     } catch {
       /* ignore */
     }
+  }, []);
+
+  useEffect(() => {
+    // touch / mobile detection → enable the on-screen control pad + lighter graphics
+    const coarse =
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(pointer: coarse)').matches ||
+        /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent));
+    setIsTouchDevice(coarse);
+    if (coarse) {
+      gameRef.current?.enableTouchMode();
+      try {
+        if (!localStorage.getItem('sandstorm_settings_v1')) {
+          // first run on a phone/tablet: lighter default graphics for smooth FPS
+          setSettings((s) => ({ ...s, quality: 'low', renderDistance: Math.min(s.renderDistance, 150) }));
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    const pq = window.matchMedia('(orientation: portrait)');
+    const upd = () => setPortrait(pq.matches);
+    upd();
+    pq.addEventListener('change', upd);
+    return () => pq.removeEventListener('change', upd);
   }, []);
 
   useEffect(() => {
@@ -1071,7 +1379,10 @@ export default function GameShell() {
           )}
 
           {/* compass */}
-          <div className="absolute left-1/2 top-3 -translate-x-1/2">
+          <div
+            className="absolute left-1/2 top-3 -translate-x-1/2"
+            style={isTouchDevice ? { transform: 'translateX(-50%) scale(0.78)', transformOrigin: 'top center' } : undefined}
+          >
             <Compass hud={hud} pips={pips} />
             {hud.teamMode && (
               <div className="mx-auto mt-1.5">
@@ -1122,7 +1433,10 @@ export default function GameShell() {
           </div>
 
           {/* score panel + squad, top-left */}
-          <div className="absolute left-4 top-4 flex flex-col items-start gap-2">
+          <div
+            className="absolute left-4 top-4 flex flex-col items-start gap-2"
+            style={isTouchDevice ? { transform: 'scale(0.85)', transformOrigin: 'top left' } : undefined}
+          >
             <div className="rounded-sm border border-white/10 bg-black/40 px-3 py-2 backdrop-blur-[2px]">
               <div className="text-[10px] tracking-[0.3em] text-white/60">SCORE</div>
               <div className="text-2xl font-bold leading-none tracking-wider">{hud.score.toLocaleString()}</div>
@@ -1171,7 +1485,12 @@ export default function GameShell() {
           </div>
 
           {/* kill feed top-right */}
-          <div className="absolute right-4 top-4 flex w-[300px] flex-col items-end gap-1">
+          <div
+            className={`absolute flex flex-col items-end gap-1 ${
+              isTouchDevice ? 'right-3 top-[58px] w-[240px]' : 'right-4 top-4 w-[300px]'
+            }`}
+            style={isTouchDevice ? { transform: 'scale(0.85)', transformOrigin: 'top right' } : undefined}
+          >
             {settings.showFps && (
               <div className="rounded-sm border border-white/10 bg-black/40 px-2 py-1 text-[11px] font-bold tracking-widest text-emerald-300 backdrop-blur-[2px]">
                 {hud.fps} FPS
@@ -1192,8 +1511,13 @@ export default function GameShell() {
             ))}
           </div>
 
-          {/* minimap + health bottom-left */}
-          <div className="absolute bottom-4 left-4 flex flex-col gap-2">
+          {/* minimap + health bottom-left (raised under the score panel on touch) */}
+          <div
+            className={`absolute flex w-[150px] flex-col gap-2 ${
+              isTouchDevice ? 'left-2 top-[128px]' : 'bottom-4 left-4'
+            }`}
+            style={isTouchDevice ? { transform: 'scale(0.76)', transformOrigin: 'top left' } : undefined}
+          >
             <Minimap hud={hud} />
             <div className="w-[150px]">
               <div className="mb-1 flex justify-between text-[10px] tracking-[0.25em] text-white/70">
@@ -1211,8 +1535,15 @@ export default function GameShell() {
             </div>
           </div>
 
-          {/* ammo bottom-right */}
-          <div className="absolute bottom-4 right-5 text-right">
+          {/* ammo bottom-right (bottom-center on touch, clear of the buttons) */}
+          <div
+            className={`text-right ${
+              isTouchDevice
+                ? 'absolute bottom-3 left-1/2 -translate-x-1/2 text-center'
+                : 'absolute bottom-4 right-5'
+            }`}
+            style={isTouchDevice ? { transform: 'translateX(-50%) scale(0.85)', transformOrigin: 'bottom center' } : undefined}
+          >
             <div className="text-[11px] tracking-[0.3em] text-white/60">
               {hud.weaponName} · {hud.weaponMode} · {hud.weaponCaliber}
             </div>
@@ -1320,6 +1651,20 @@ export default function GameShell() {
               AUDIO MUTED (M)
             </div>
           )}
+
+          {/* touch control pad (phones / tablets) — sits above all HUD visuals */}
+          {isTouchDevice && gameRef.current && (
+            <TouchControls game={gameRef.current} hud={hud} />
+          )}
+        </div>
+      )}
+
+      {/* rotate-device notice (portrait phones mid-match) */}
+      {isTouchDevice && portrait && (phase === 'playing' || phase === 'dead') && (
+        <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-3 bg-black/90 text-white">
+          <div className="text-5xl">📱</div>
+          <div className="text-lg font-bold tracking-[0.35em] text-amber-300">ROTATE YOUR DEVICE</div>
+          <div className="text-[11px] tracking-[0.25em] text-white/60">SANDSTORM IS PLAYED IN LANDSCAPE</div>
         </div>
       )}
 
@@ -1349,7 +1694,9 @@ export default function GameShell() {
                   <div className="text-xs text-white/50">
                     BEST SCORE <span className="ml-1 text-base font-bold text-white">{best.toLocaleString()}</span>
                   </div>
-                  <div className="text-[10px] tracking-widest text-white/35">DESKTOP + MOUSE</div>
+                  <div className="text-[10px] tracking-widest text-white/35">
+                    {isTouchDevice ? 'TOUCH CONTROLS READY' : 'DESKTOP + MOUSE'}
+                  </div>
                 </div>
                 <div className="mt-3 grid grid-cols-2 gap-3">
                   <Button
@@ -1381,7 +1728,9 @@ export default function GameShell() {
                   </Button>
                 </div>
                 <div className="mt-2.5 text-center text-[10px] tracking-[0.25em] text-white/35">
-                  DEPLOY GOES FULLSCREEN — CTRL+W IS LOCKED OUT · ESC = MINIMIZE / PAUSE · M MUTES
+                  {isTouchDevice
+                    ? 'TOUCH PAD ENABLES FIRE · ADS · JUMP · CROUCH · SPRINT · SLOTS · DRAG RIGHT SIDE TO LOOK'
+                    : 'DEPLOY GOES FULLSCREEN — CTRL+W IS LOCKED OUT · ESC = MINIMIZE / PAUSE · M MUTES'}
                 </div>
               </div>
             </div>

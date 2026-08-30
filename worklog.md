@@ -171,3 +171,20 @@ Work Log:
 Stage Summary:
 - Fullscreen now shows the ENTIRE display (HUD + menus) — root cause was element-scoped fullscreen, fixed via documentElement.
 - Every hit and kill now has unmissable feedback: color-coded hitmarker (white/amber/red + kill ring), center kill-confirm banner with points + victim name + headshot/boss variants, kill feed, and score updates — in solo, co-op bots, bosses, and PvP.
+
+---
+Task ID: 9
+Agent: main (Z.ai Code)
+Task: Mobile version — full touch controls (buttons + stick + look) and mobile display adaptations
+
+Work Log:
+- engine.ts: added a complete touch control surface — enableTouchMode() (coarse-pointer: skips pointer lock, hud.locked reports ready so the CLICK-TO-ENGAGE overlay never blocks touch), setMoveAxis(x,z) analog stick merged into updatePlayer (deadzone 0.14, speed scales with stick magnitude), addLook(dx,dy) drag-camera (1.45x gain, ADS-scaled), setFireHeld/setAdsHeld (drives existing combat flags), setSprint/setCrouch (synthetic ShiftLeft/KeyC), queueJump() with jump buffering, queueReload(), selectSlot(i), setScoreboard(v), pauseGame(); onMouseDown no-ops in touchMode (no accidental fire/recapture).
+- GameShell.tsx: new TouchBtn (pointer-capture hold button, fire=red/ads=amber/active tones), TouchStick (128px analog joystick, floating knob, bottom-left), TouchLook (right-58% drag surface), TouchControls pad — CoD Mobile layout: big FIRE + ADS + JUMP + CROUCH(toggle) + R + weapon slots 1/2/3 (highlights active slot) + second FIRE on the left edge + SPRINT hold + top-right PAUSE + hold-TAB scoreboard buttons. Multi-touch via per-element pointer capture (move + look + fire simultaneously).
+- Mobile detection: pointer:coarse or mobile UA → setIsTouchDevice, engine.enableTouchMode(), first-run default settings quality=low/renderDistance<=150 for phone GPUs; portrait listener → full-screen ROTATE YOUR DEVICE overlay during play.
+- HUD re-layout for small landscape screens (conditional on touch): compass ×0.78, score panel ×0.85, kill feed narrowed + shifted under the pause buttons, minimap+health moved up-left under score panel ×0.76, ammo block moved bottom-center — all corners stay clear of the control pad. Menu badge/hints switch to TOUCH CONTROLS READY text on mobile.
+- layout.tsx: added Next.js Viewport export — device-width, no user scaling (pinch-zoom breaks aiming), viewportFit=cover for notched phones.
+- Browser-verified with iPhone 14 emulation: portrait shows rotate overlay; landscape (844×390) shows full pad; drag-look rotated camera (Δyaw 0.457 rad per 150px); FIRE hold drained 7 rounds and released cleanly; joystick analog axis 0.63 moved player 2.14m and reset on release; weapon slot tap switched M1911→M4A1 (0.42s switch anim); pause button → paused; fresh DESKTOP session: touchMode=false, 0 fire buttons, pointer lock + classic HUD unchanged. Lint clean, no page errors.
+
+Stage Summary:
+- Game is now fully playable on phones/tablets in landscape: analog stick, drag-look, and every action as an on-screen button; menus/HUD scale for small screens; desktop experience untouched.
+- Same feature parity on mobile: solo survival, multiplayer rooms, scoreboard, pause, weapon slots, knife, reload, sprint, crouch, jump.
