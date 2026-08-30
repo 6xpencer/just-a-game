@@ -16,12 +16,13 @@ import {
   type GamePhase,
   type GameSettings,
   type HudSnapshot,
+  type MatchResult,
   type QualityPreset,
   type RadarDot,
   type TeamSide,
 } from '@/game/engine';
 import { WEAPON_SPECS, type WeaponSpec } from '@/game/weapon';
-import { NetClient, type LobbyPlayer, type TeamSize } from '@/game/net';
+import { NetClient, type LobbyPlayer, type ScoreRow, type TeamSize } from '@/game/net';
 
 interface FeedItem {
   id: number;
@@ -58,6 +59,12 @@ function fmtTime(t: number): string {
 const COMPASS_LABELS: Record<number, string> = {
   0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW',
 };
+
+const MATCH_LENGTHS = [
+  { s: 300, label: '5 MIN' },
+  { s: 600, label: '10 MIN' },
+  { s: 900, label: '15 MIN' },
+];
 
 // ------------------------------------------------------------------ compass
 
@@ -419,6 +426,107 @@ function LoadoutPicker({
   );
 }
 
+// --------------------------------------------------------------- scoreboard
+
+/** One team column of the kill scoreboard (TAB overlay + match results). */
+function ScoreTeamColumn({
+  side,
+  rows,
+  myId,
+}: {
+  side: TeamSide;
+  rows: ScoreRow[];
+  myId?: string;
+}) {
+  const sorted = rows
+    .filter((r) => r.team === side)
+    .sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || a.name.localeCompare(b.name));
+  const accent = side === 'red' ? 'text-red-300' : 'text-sky-300';
+  const bar = side === 'red' ? 'border-red-500/40' : 'border-sky-500/40';
+  return (
+    <div className={`flex-1 rounded-md border ${bar} bg-black/45 p-3`}>
+      <div className={`mb-2 flex items-center justify-between text-[11px] font-black tracking-[0.3em] ${accent}`}>
+        <span>{side.toUpperCase()} TEAM</span>
+        <span className="tabular-nums text-white/60">{rows.filter((r) => r.team === side).reduce((s, r) => s + r.kills, 0)} KILLS</span>
+      </div>
+      <div className="mb-1 flex justify-between text-[9px] tracking-[0.25em] text-white/35">
+        <span>OPERATOR</span>
+        <span>
+          <span className="mr-2 inline-block w-5 text-center">K</span>
+          <span className="inline-block w-5 text-center">D</span>
+        </span>
+      </div>
+      {sorted.length === 0 && (
+        <div className="py-2 text-center text-[10px] tracking-widest text-white/30">NO OPERATORS</div>
+      )}
+      {sorted.map((r) => (
+        <div
+          key={r.id}
+          className={`flex items-center justify-between border-b border-white/5 py-1 text-[12px] last:border-0 ${
+            r.alive ? '' : 'opacity-40'
+          }`}
+        >
+          <span className="truncate pr-2 font-bold tracking-wider text-white/90">
+            {r.host ? <span className="mr-1 text-amber-300">★</span> : null}
+            {r.name}
+            {!r.alive ? <span className="ml-1.5 text-[8px] tracking-widest text-red-400/80">K.I.A.</span> : null}
+            {r.bot ? <span className="ml-1.5 text-[8px] tracking-widest text-white/40">[BOT]</span> : null}
+            {r.id === myId ? <span className="ml-1.5 text-[9px] tracking-widest text-emerald-300">(YOU)</span> : null}
+          </span>
+          <span className="tabular-nums text-white/80">
+            <span className="mr-2 inline-block w-5 text-center font-bold">{r.kills}</span>
+            <span className="inline-block w-5 text-center text-white/50">{r.deaths}</span>
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Hold-TAB team scoreboard (like every arena shooter). */
+function TabScoreboard({ hud, myId }: { hud: HudSnapshot; myId?: string }) {
+  if (!hud.teamMode || !hud.scoreboardOpen) return null;
+  return (
+    <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/60 backdrop-blur-[2px]">
+      <div className="w-[780px] max-w-[94vw] rounded-lg border border-white/15 bg-black/70 p-5 text-white shadow-2xl">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-[10px] tracking-[0.4em] text-amber-300/90">TEAM DEATHMATCH</div>
+            <div className="text-lg font-black tracking-[0.25em]">SQUAD {hud.squadCode}</div>
+          </div>
+          <div className="flex items-center gap-4">
+            <div className="text-right">
+              <div className="text-[9px] tracking-[0.3em] text-white/40">TIME LEFT</div>
+              <div
+                className={`text-xl font-black tabular-nums leading-none ${
+                  hud.matchTime >= 0 && hud.matchTime <= 30 ? 'text-red-400' : 'text-white'
+                }`}
+              >
+                {hud.matchTime >= 0 ? fmtTime(hud.matchTime) : '—'}
+              </div>
+            </div>
+            <div className="text-center">
+              <div className="text-[9px] tracking-[0.3em] text-white/40">SCORE</div>
+              <div className="text-xl font-black tabular-nums leading-none">
+                <span className="text-red-300">{hud.teamRed}</span>
+                <span className="mx-1.5 text-white/40">:</span>
+                <span className="text-sky-300">{hud.teamBlue}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="mt-4 flex gap-3">
+          <ScoreTeamColumn side="red" rows={hud.board} myId={myId} />
+          <ScoreTeamColumn side="blue" rows={hud.board} myId={myId} />
+        </div>
+        <div className="mt-3 text-center text-[9px] tracking-[0.3em] text-white/35">
+          RELEASE TAB TO RETURN TO THE FIGHT
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ------------------------------------------------------------------- shell
 
 export default function GameShell() {
@@ -436,6 +544,7 @@ export default function GameShell() {
   const [deathStats, setDeathStats] = useState<DeathStats | null>(null);
   const [best, setBest] = useState(0);
   const [muted, setMuted] = useState(false);
+  const [matchEnd, setMatchEnd] = useState<MatchResult | null>(null);
 
   // settings (persisted + live-applied to the engine)
   const [settings, setSettings] = useState<GameSettings>(DEFAULT_SETTINGS);
@@ -468,6 +577,8 @@ export default function GameShell() {
   const botsRef = useRef(true);
   const [teamSize, setTeamSize] = useState<TeamSize>(2);
   const teamSizeRef = useRef<TeamSize>(2);
+  const [matchLen, setMatchLen] = useState(600); // match time limit (seconds)
+  const matchLenRef = useRef(600);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -479,7 +590,12 @@ export default function GameShell() {
         if (mountedRef.current) setHud(h);
       },
       onPhase: (p) => {
-        if (mountedRef.current) setPhase(p);
+        if (!mountedRef.current) return;
+        setPhase(p);
+        if (p === 'playing') setMatchEnd(null);
+      },
+      onMatchEnd: (r) => {
+        if (mountedRef.current) setMatchEnd(r);
       },
       onHitmarker: (head, kill) => {
         if (!mountedRef.current) return;
@@ -595,6 +711,11 @@ export default function GameShell() {
     setTeamSize(n);
   }, []);
 
+  const applyMatchLen = useCallback((s: number) => {
+    matchLenRef.current = s;
+    setMatchLen(s);
+  }, []);
+
   const pickLoadout = useCallback((id: string) => {
     setLoadoutId(id);
     try {
@@ -648,10 +769,11 @@ export default function GameShell() {
 
   const attachNetHandlers = useCallback(
     (net: NetClient) => {
-      net.onLobby = (players, botsFlag, ts) => {
+      net.onLobby = (players, botsFlag, ts, tl) => {
         if (mountedRef.current) {
           setLobbyPlayers(players);
           if (typeof ts === 'number') applyTeamSize(Math.min(10, Math.max(1, ts)) as TeamSize);
+          if (typeof tl === 'number') applyMatchLen(tl);
         }
         if (typeof botsFlag === 'boolean') applyBots(botsFlag);
       };
@@ -671,6 +793,7 @@ export default function GameShell() {
             bots: botsRef.current,
             teamSize: teamSizeRef.current,
             team: roster.find((p) => p.id === n.id)?.team ?? 'red',
+            timeLimit: matchLenRef.current,
             roster,
           });
         }
@@ -684,6 +807,13 @@ export default function GameShell() {
         setMpError('HOST DISCONNECTED — SQUAD DISBANDED');
         setLobbyPlayers([]);
         setRoomCode('');
+      };
+      net.onEnded = () => {
+        // the host sent everyone back to the lobby after a match
+        if (!mountedRef.current) return;
+        gameRef.current?.returnToLobby();
+        setMatchEnd(null);
+        setScreen('lobby');
       };
     },
     [applyBots, applyTeamSize]
@@ -703,7 +833,7 @@ export default function GameShell() {
     attachNetHandlers(net);
     try {
       await net.waitReady();
-      const ack = await net.create(name, botsRef.current, teamSizeRef.current);
+      const ack = await net.create(name, botsRef.current, teamSizeRef.current, matchLenRef.current);
       if (!ack.ok) {
         setMpError(ack.error ?? 'FAILED TO CREATE SQUAD');
         net.disconnect();
@@ -718,6 +848,7 @@ export default function GameShell() {
         applyTeamSize(Math.min(10, Math.max(1, Math.round(ack.teamSize))) as TeamSize);
       }
       if (typeof ack.bots === 'boolean') applyBots(ack.bots);
+      if (typeof ack.timeLimit === 'number') applyMatchLen(ack.timeLimit);
       (window as unknown as { __net?: NetClient }).__net = net;
       setScreen('lobby');
     } catch (e) {
@@ -763,6 +894,7 @@ export default function GameShell() {
         applyTeamSize(Math.min(10, Math.max(1, Math.round(ack.teamSize))) as TeamSize);
       }
       if (typeof ack.bots === 'boolean') applyBots(ack.bots);
+      if (typeof ack.timeLimit === 'number') applyMatchLen(ack.timeLimit);
       (window as unknown as { __net?: NetClient }).__net = net;
       setScreen('lobby');
     } catch (e) {
@@ -816,6 +948,29 @@ export default function GameShell() {
     netRef.current?.setBots(next);
   }, [applyBots]);
 
+  /** Host-only: change the match time limit (lobby, pre-start). */
+  const setMatchLength = useCallback(
+    (seconds: number) => {
+      if (!isHostRef.current) return;
+      applyMatchLen(seconds);
+      netRef.current?.setTimeLimit(seconds);
+    },
+    [applyMatchLen]
+  );
+
+  /** Host: final whistle — reset scores/bots and redeploy everyone. */
+  const handlePlayAgain = useCallback(() => {
+    setDeathStats(null);
+    gameRef.current?.setPrimary(loadoutId);
+    gameRef.current?.restart();
+    if (isHostRef.current) netRef.current?.requestRestart();
+  }, [loadoutId]);
+
+  /** Host: take the squad back to the lobby (server resets the room). */
+  const handleEndToLobby = useCallback(() => {
+    netRef.current?.sendEnd(); // server answers with mp:ended → lobby for ALL
+  }, []);
+
   // prune stale pips periodically
   useEffect(() => {
     const iv = window.setInterval(() => setPips((cur) => cur.slice(-6)), 2000);
@@ -851,19 +1006,35 @@ export default function GameShell() {
           <div className="absolute left-1/2 top-3 -translate-x-1/2">
             <Compass hud={hud} pips={pips} />
             {hud.teamMode && (
-              <div className="mx-auto mt-1.5 flex w-[300px] max-w-[70vw] items-center justify-center gap-3 rounded-sm border border-white/10 bg-black/45 px-4 py-1.5 backdrop-blur-[2px]">
-                <span className={`text-sm font-black tabular-nums ${hud.myTeam === 'red' ? 'text-red-300' : 'text-white/70'}`}>
-                  {hud.teamRed}
-                </span>
-                <span className="text-[10px] font-bold tracking-[0.3em] text-red-400/90">RED</span>
-                <span className="text-[10px] tracking-[0.2em] text-white/35">VS</span>
-                <span className="text-[10px] font-bold tracking-[0.3em] text-sky-300/90">BLUE</span>
-                <span className={`text-sm font-black tabular-nums ${hud.myTeam === 'blue' ? 'text-sky-200' : 'text-white/70'}`}>
-                  {hud.teamBlue}
-                </span>
-                <span className="ml-2 border-l border-white/15 pl-2 text-[9px] tracking-[0.2em] text-white/45">
-                  YOU: {hud.myTeam.toUpperCase()}
-                </span>
+              <div className="mx-auto mt-1.5">
+                {/* match header: RED kills vs BLUE kills around the match clock */}
+                <div className="flex w-[430px] max-w-[82vw] items-stretch justify-center overflow-hidden rounded-sm border border-white/15 bg-black/60 shadow-[0_2px_10px_rgba(0,0,0,0.5)] backdrop-blur-[2px]">
+                  <div className="flex flex-1 items-center justify-end gap-2.5 bg-red-950/50 px-3.5 py-1.5">
+                    <span className="text-[10px] font-bold tracking-[0.3em] text-red-300/80">RED</span>
+                    <span className="text-2xl font-black tabular-nums leading-none text-red-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
+                      {hud.teamRed}
+                    </span>
+                  </div>
+                  <div className="flex min-w-[92px] flex-col items-center justify-center border-x border-white/10 px-3 py-1">
+                    <span className="text-[8px] tracking-[0.3em] text-white/40">TIME LEFT</span>
+                    <span
+                      className={`text-lg font-black tabular-nums leading-none ${
+                        hud.matchTime >= 0 && hud.matchTime <= 30 ? 'animate-pulse text-red-400' : 'text-white'
+                      }`}
+                    >
+                      {hud.matchTime >= 0 ? fmtTime(hud.matchTime) : '∞'}
+                    </span>
+                  </div>
+                  <div className="flex flex-1 items-center justify-start gap-2.5 bg-sky-950/50 px-3.5 py-1.5">
+                    <span className="text-2xl font-black tabular-nums leading-none text-sky-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
+                      {hud.teamBlue}
+                    </span>
+                    <span className="text-[10px] font-bold tracking-[0.3em] text-sky-300/80">BLUE</span>
+                  </div>
+                </div>
+                <div className="mt-0.5 text-center text-[9px] tracking-[0.3em] text-white/40">
+                  YOU: {hud.myTeam.toUpperCase()} · KILLS SCORE · TAB = SCOREBOARD
+                </div>
               </div>
             )}
             {hud.bossActive && (
@@ -1072,6 +1243,9 @@ export default function GameShell() {
             </div>
           )}
 
+          {/* hold-TAB team scoreboard */}
+          <TabScoreboard hud={hud} myId={netRef.current?.id} />
+
           {muted && (
             <div className="absolute bottom-4 left-1/2 -translate-x-1/2 text-[10px] tracking-[0.3em] text-white/40">
               AUDIO MUTED (M)
@@ -1082,68 +1256,88 @@ export default function GameShell() {
 
       {/* ============================ START MENU ============================ */}
       {phase === 'menu' && screen === 'menu' && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(60,50,30,0.88),rgba(8,8,6,0.97))]">
-          <div className="w-[560px] max-w-[92vw] rounded-lg border border-white/10 bg-black/55 p-8 text-white shadow-2xl backdrop-blur">
-            <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // TRAINING SERVER</div>
-            <h1 className="mt-2 text-4xl font-black tracking-[0.12em] drop-shadow-lg">
-              OPERATION <span className="text-amber-300">SANDSTORM</span>
-            </h1>
-            <p className="mt-2 text-sm leading-relaxed text-white/70">
-              Open-world desert combat. Permanent daylight. Enemies take cover, peek out to fire
-              and bullets fly with real travel time. Slow 1 HP/s regen — medkits matter. Go solo
-              against AI waves, or squad up: RED vs BLUE team deathmatch from 1v1 to 10v10.
-            </p>
+        <div className="absolute inset-0 flex items-center justify-center overflow-hidden bg-[radial-gradient(ellipse_at_center,rgba(60,50,30,0.88),rgba(8,8,6,0.97))] p-3">
+          {/* wide horizontal card — two columns so it never scrolls */}
+          <div className="grid max-h-[96vh] w-[980px] max-w-[97vw] grid-cols-1 overflow-y-auto rounded-lg border border-white/10 bg-black/55 text-white shadow-2xl backdrop-blur lg:grid-cols-[1.12fr_0.88fr] lg:overflow-hidden">
+            {/* left: branding + actions */}
+            <div className="flex flex-col justify-between p-7">
+              <div>
+                <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // TRAINING SERVER</div>
+                <h1 className="mt-2 text-4xl font-black tracking-[0.12em] drop-shadow-lg">
+                  OPERATION <span className="text-amber-300">SANDSTORM</span>
+                </h1>
+                <p className="mt-2 text-[13px] leading-relaxed text-white/70">
+                  Open-world desert combat, permanent daylight. Bots take cover and peek-fire,
+                  bullets fly with real travel time, health regens a slow 1 HP/s. Fly solo against
+                  AI waves — or squad up: RED vs BLUE team deathmatch, 1v1 to 10v10, joinable
+                  anytime (even mid-match) until the room is full. Most kills when the clock hits
+                  zero wins.
+                </p>
+              </div>
 
-            <div className="mt-5 grid grid-cols-2 gap-x-6 gap-y-1.5 rounded-md border border-white/10 bg-white/[0.04] p-4 text-[12px]">
-              <span className="text-white/50">MOVE</span><span className="font-bold">W A S D</span>
-              <span className="text-white/50">JUMP</span><span className="font-bold">SPACE</span>
-              <span className="text-white/50">SPRINT / CROUCH</span><span className="font-bold">SHIFT / C</span>
-              <span className="text-white/50">FIRE (FULL-AUTO)</span><span className="font-bold text-amber-300">LEFT MOUSE</span>
-              <span className="text-white/50">AIM DOWN SIGHTS</span><span className="font-bold text-amber-300">RIGHT MOUSE</span>
-              <span className="text-white/50">RELOAD</span><span className="font-bold">R</span>
-              <span className="text-white/50">SWAP WEAPON</span><span className="font-bold">1 · 2 · 3 / WHEEL</span>
-              <span className="text-white/50">KNIFE (SLOT 3)</span><span className="font-bold">ONE-HIT GRUNTS</span>
-              <span className="text-white/50">PAUSE / MUTE</span><span className="font-bold">ESC / M</span>
-            </div>
-
-            {/* action bar — stacked rows so buttons never overlap the score */}
-            <div className="mt-6 rounded-md border border-white/10 bg-white/[0.03] p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs text-white/50">
-                  BEST SCORE <span className="ml-1 text-base font-bold text-white">{best.toLocaleString()}</span>
+              <div className="mt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-4 py-2.5">
+                  <div className="text-xs text-white/50">
+                    BEST SCORE <span className="ml-1 text-base font-bold text-white">{best.toLocaleString()}</span>
+                  </div>
+                  <div className="text-[10px] tracking-widest text-white/35">DESKTOP + MOUSE</div>
                 </div>
-                <div className="text-[10px] tracking-widest text-white/35">
-                  DESKTOP + MOUSE REQUIRED · CLICK DEPLOY TO LOCK CURSOR
+                <div className="mt-3 grid grid-cols-2 gap-3">
+                  <Button
+                    onClick={() => setSettingsOpen(true)}
+                    variant="outline"
+                    className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent px-3 text-sm font-bold tracking-[0.2em] text-white hover:bg-white/10"
+                  >
+                    SETTINGS
+                  </Button>
+                  <Button
+                    onClick={() => setScreen('loadout')}
+                    variant="outline"
+                    className="h-12 min-h-[44px] cursor-pointer border-amber-400/40 bg-transparent px-3 text-sm font-bold tracking-[0.2em] text-amber-300 hover:bg-amber-400/10"
+                  >
+                    LOADOUT
+                  </Button>
+                  <Button
+                    onClick={() => setScreen('mp')}
+                    variant="outline"
+                    className="h-12 min-h-[44px] cursor-pointer border-emerald-400/40 bg-transparent px-3 text-sm font-bold tracking-[0.15em] text-emerald-300 hover:bg-emerald-400/10"
+                  >
+                    MULTIPLAYER
+                  </Button>
+                  <Button
+                    onClick={handleDeploy}
+                    className="h-12 min-h-[44px] cursor-pointer bg-amber-400 px-6 text-base font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+                  >
+                    DEPLOY SOLO
+                  </Button>
+                </div>
+                <div className="mt-2.5 text-center text-[10px] tracking-[0.25em] text-white/35">
+                  CLICK DEPLOY TO LOCK CURSOR · ESC PAUSES · M MUTES
                 </div>
               </div>
-              <div className="mt-3 grid grid-cols-2 gap-3">
-                <Button
-                  onClick={() => setSettingsOpen(true)}
-                  variant="outline"
-                  className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent px-3 text-sm font-bold tracking-[0.2em] text-white hover:bg-white/10"
-                >
-                  SETTINGS
-                </Button>
-                <Button
-                  onClick={() => setScreen('loadout')}
-                  variant="outline"
-                  className="h-12 min-h-[44px] cursor-pointer border-amber-400/40 bg-transparent px-3 text-sm font-bold tracking-[0.2em] text-amber-300 hover:bg-amber-400/10"
-                >
-                  LOADOUT
-                </Button>
-                <Button
-                  onClick={() => setScreen('mp')}
-                  variant="outline"
-                  className="h-12 min-h-[44px] cursor-pointer border-emerald-400/40 bg-transparent px-3 text-sm font-bold tracking-[0.15em] text-emerald-300 hover:bg-emerald-400/10"
-                >
-                  MULTIPLAYER
-                </Button>
-                <Button
-                  onClick={handleDeploy}
-                  className="h-12 min-h-[44px] cursor-pointer bg-amber-400 px-6 text-base font-bold tracking-[0.25em] text-black hover:bg-amber-300"
-                >
-                  DEPLOY SOLO
-                </Button>
+            </div>
+
+            {/* right: controls — compact single column */}
+            <div className="border-t border-white/10 bg-white/[0.03] p-6 lg:border-l lg:border-t-0">
+              <div className="text-[10px] font-bold tracking-[0.4em] text-white/45">FIELD MANUAL</div>
+              <div className="mt-3 space-y-[5px] text-[12px]">
+                <div className="flex justify-between gap-4"><span className="text-white/50">MOVE</span><span className="font-bold">W A S D</span></div>
+                <div className="flex justify-between gap-4"><span className="text-white/50">JUMP</span><span className="font-bold">SPACE</span></div>
+                <div className="flex justify-between gap-4"><span className="text-white/50">SPRINT / CROUCH</span><span className="font-bold">SHIFT / C</span></div>
+                <div className="flex justify-between gap-4"><span className="text-white/50">FIRE (FULL-AUTO)</span><span className="font-bold text-amber-300">LEFT MOUSE</span></div>
+                <div className="flex justify-between gap-4"><span className="text-white/50">AIM DOWN SIGHTS</span><span className="font-bold text-amber-300">RIGHT MOUSE</span></div>
+                <div className="flex justify-between gap-4"><span className="text-white/50">RELOAD</span><span className="font-bold">R</span></div>
+                <div className="flex justify-between gap-4"><span className="text-white/50">SWAP WEAPON</span><span className="font-bold">1 · 2 · 3 / WHEEL</span></div>
+                <div className="flex justify-between gap-4"><span className="text-white/50">KNIFE (SLOT 3)</span><span className="font-bold">ONE-HIT GRUNTS</span></div>
+                <div className="flex justify-between gap-4"><span className="text-white/50">TEAM SCOREBOARD</span><span className="font-bold text-amber-300">HOLD TAB</span></div>
+                <div className="flex justify-between gap-4"><span className="text-white/50">PAUSE / MUTE</span><span className="font-bold">ESC / M</span></div>
+              </div>
+              <div className="mt-4 rounded-md border border-white/10 bg-black/30 p-3 text-[11px] leading-relaxed text-white/55">
+                <div className="font-bold tracking-[0.25em] text-white/75">MATCH RULES</div>
+                <div className="mt-1">• Team score = total kills · highest wins at 0:00</div>
+                <div>• Match lengths 5 / 10 / 15 min — set by the host</div>
+                <div>• Ready up to start · uneven teams allowed</div>
+                <div>• Room codes stay joinable until the match is full</div>
               </div>
             </div>
           </div>
@@ -1212,13 +1406,13 @@ export default function GameShell() {
 
       {/* ====================== MULTIPLAYER PANEL ====================== */}
       {phase === 'menu' && screen === 'mp' && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(20,50,35,0.9),rgba(5,8,6,0.97))]">
-          <div className="w-[560px] max-w-[92vw] rounded-lg border border-emerald-400/20 bg-black/60 p-8 text-white shadow-2xl backdrop-blur">
+        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(20,50,35,0.9),rgba(5,8,6,0.97))] p-3">
+          <div className="max-h-[96vh] w-[620px] max-w-[94vw] overflow-y-auto rounded-lg border border-emerald-400/20 bg-black/60 p-6 text-white shadow-2xl backdrop-blur">
             <div className="text-[11px] tracking-[0.5em] text-emerald-300/90">TASK FORCE 141 // SQUAD UPLINK</div>
-            <h1 className="mt-2 text-4xl font-black tracking-[0.12em] drop-shadow-lg">
+            <h1 className="mt-2 text-3xl font-black tracking-[0.12em] drop-shadow-lg">
               MULTIPLAYER <span className="text-emerald-300">DEPLOY</span>
             </h1>
-            <p className="mt-2 text-sm leading-relaxed text-white/70">
+            <p className="mt-2 text-[13px] leading-relaxed text-white/70">
               Squad up on the same network. Create a server and share the room code, or enter a
               code to join. Rooms live in memory on the match host — no accounts, no database.
               If you reload the page, just re-enter your callsign and join again.
@@ -1290,6 +1484,26 @@ export default function GameShell() {
                 <div className={`mt-1 text-[10px] tracking-widest ${bots ? 'text-white/40' : 'text-red-300/90'}`}>
                   {bots ? 'AI FILLS BOTH TEAMS' : 'HUMANS ONLY — UNEVEN TEAMS OK'}
                 </div>
+                <div className="mt-3 text-[10px] tracking-[0.25em] text-white/50">MATCH LENGTH</div>
+                <div className="mt-1 grid grid-cols-3 gap-1.5">
+                  {MATCH_LENGTHS.map((m) => (
+                    <button
+                      key={m.s}
+                      type="button"
+                      onClick={() => applyMatchLen(m.s)}
+                      className={`h-9 min-h-[36px] cursor-pointer rounded border text-[11px] font-bold tracking-wider transition-colors ${
+                        matchLen === m.s
+                          ? 'border-amber-400 bg-amber-400/20 text-amber-200'
+                          : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-1 text-[10px] tracking-widest text-white/40">
+                  MOST KILLS AT 0:00 WINS · HOST CAN CHANGE IT IN THE LOBBY
+                </div>
                 <Button
                   onClick={handleCreateSquad}
                   disabled={mpBusy}
@@ -1301,7 +1515,8 @@ export default function GameShell() {
               <div className="rounded-md border border-white/10 bg-white/[0.04] p-4">
                 <div className="text-[11px] font-bold tracking-[0.25em] text-amber-300">JOIN SERVER</div>
                 <p className="mt-1 text-[11px] leading-relaxed text-white/55">
-                  Enter the 5-character room code from your teammate.
+                  Enter the 5-character room code. Codes stay joinable even after the match
+                  starts — you deploy straight into the fight (unless the room is full).
                 </p>
                 <Input
                   value={joinCode}
@@ -1360,19 +1575,37 @@ export default function GameShell() {
               </button>
               <div className="mt-2 text-[11px] tracking-[0.25em] text-white/60">
                 {teamSize}v{teamSize} TEAM DEATHMATCH ·{' '}
+                <span className="text-amber-200">{matchLen / 60} MIN MATCH</span> ·{' '}
                 <span className={bots ? 'text-emerald-300' : 'text-red-300'}>
                   {bots ? 'AI BOTS FILL BOTH TEAMS' : 'HUMANS ONLY'}
                 </span>
                 {!isHost && ' · SET BY HOST'}
               </div>
               {isHost && (
-                <button
-                  type="button"
-                  onClick={toggleBots}
-                  className="mt-1 cursor-pointer text-[10px] tracking-[0.3em] text-white/40 hover:text-white/80"
-                >
-                  HOST: TOGGLE BOTS
-                </button>
+                <div className="mt-2 flex items-center justify-center gap-2">
+                  <span className="text-[10px] tracking-[0.3em] text-white/40">HOST:</span>
+                  {MATCH_LENGTHS.map((m) => (
+                    <button
+                      key={m.s}
+                      type="button"
+                      onClick={() => setMatchLength(m.s)}
+                      className={`h-7 min-h-[28px] cursor-pointer rounded border px-2.5 text-[10px] font-bold tracking-widest transition-colors ${
+                        matchLen === m.s
+                          ? 'border-amber-400 bg-amber-400/20 text-amber-200'
+                          : 'border-white/15 bg-transparent text-white/50 hover:bg-white/10'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={toggleBots}
+                    className="ml-2 cursor-pointer text-[10px] tracking-[0.3em] text-white/40 hover:text-white/80"
+                  >
+                    TOGGLE BOTS
+                  </button>
+                </div>
               )}
             </div>
 
@@ -1664,6 +1897,91 @@ export default function GameShell() {
             >
               REDEPLOY NOW
             </Button>
+          </div>
+        </div>
+      )}
+
+      {/* ========================== MATCH RESULT ========================== */}
+      {phase === 'ended' && matchEnd && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(16,34,24,0.82),rgba(3,5,4,0.96))]">
+          <div className="max-h-[94vh] w-[800px] max-w-[94vw] overflow-y-auto rounded-lg border border-white/15 bg-black/75 p-6 text-white shadow-2xl backdrop-blur">
+            <div className="text-center">
+              <div className="text-[11px] tracking-[0.5em] text-amber-300/90">
+                SQUAD {hud?.squadCode ?? ''} · TIME LIMIT REACHED
+              </div>
+              <h2
+                className={`mt-2 text-5xl font-black tracking-[0.18em] drop-shadow-lg ${
+                  matchEnd.winner === 'draw'
+                    ? 'text-white/85'
+                    : matchEnd.winner === (hud?.myTeam ?? 'red')
+                      ? 'text-emerald-300'
+                      : 'text-red-400'
+                }`}
+              >
+                {matchEnd.winner === 'draw'
+                  ? 'MATCH DRAW'
+                  : matchEnd.winner === (hud?.myTeam ?? 'red')
+                    ? 'VICTORY'
+                    : 'DEFEAT'}
+              </h2>
+              <div className="mt-1 text-sm tracking-[0.2em] text-white/60">
+                {matchEnd.winner === 'draw'
+                  ? 'Neither side broke the tie'
+                  : `${matchEnd.winner.toUpperCase()} TEAM TAKES THE SECTOR`}
+              </div>
+
+              {/* final team scores */}
+              <div className="mx-auto mt-4 flex w-[430px] max-w-[85vw] items-stretch overflow-hidden rounded-sm border border-white/15">
+                <div className={`flex flex-1 items-center justify-end gap-2.5 px-4 py-2 ${matchEnd.winner === 'red' ? 'bg-red-900/60' : 'bg-red-950/40'}`}>
+                  <span className="text-[10px] font-bold tracking-[0.3em] text-red-300/80">RED</span>
+                  <span className="text-3xl font-black tabular-nums leading-none text-red-200">{matchEnd.red}</span>
+                </div>
+                <div className="flex items-center px-3 text-[10px] tracking-[0.3em] text-white/40">FINAL</div>
+                <div className={`flex flex-1 items-center justify-start gap-2.5 px-4 py-2 ${matchEnd.winner === 'blue' ? 'bg-sky-900/60' : 'bg-sky-950/40'}`}>
+                  <span className="text-3xl font-black tabular-nums leading-none text-sky-200">{matchEnd.blue}</span>
+                  <span className="text-[10px] font-bold tracking-[0.3em] text-sky-300/80">BLUE</span>
+                </div>
+              </div>
+            </div>
+
+            {/* final scoreboard */}
+            <div className="mt-5 flex gap-3">
+              <ScoreTeamColumn side="red" rows={matchEnd.board} myId={netRef.current?.id} />
+              <ScoreTeamColumn side="blue" rows={matchEnd.board} myId={netRef.current?.id} />
+            </div>
+
+            <div className="mt-5 flex flex-col gap-3 sm:flex-row">
+              {isHost ? (
+                <>
+                  <Button
+                    onClick={handlePlayAgain}
+                    className="h-12 min-h-[44px] flex-1 cursor-pointer bg-emerald-500 text-base font-bold tracking-[0.3em] text-black hover:bg-emerald-400"
+                  >
+                    PLAY AGAIN
+                  </Button>
+                  <Button
+                    onClick={handleEndToLobby}
+                    variant="outline"
+                    className="h-12 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-[0.25em] text-white hover:bg-white/10"
+                  >
+                    BACK TO LOBBY
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <div className="flex flex-1 items-center justify-center text-[11px] tracking-[0.25em] text-white/50">
+                    WAITING FOR THE HOST — PLAY AGAIN OR LOBBY
+                  </div>
+                  <Button
+                    onClick={handleLeaveSquad}
+                    variant="outline"
+                    className="h-12 min-h-[44px] cursor-pointer border-red-400/30 bg-transparent px-6 font-bold tracking-[0.25em] text-red-300 hover:bg-red-500/10"
+                  >
+                    LEAVE MATCH
+                  </Button>
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}

@@ -1,0 +1,743 @@
+              <span className="text-white/50">SPRINT / CROUCH</span><span className="font-bold">SHIFT / C</span>
+              <span className="text-white/50">FIRE (FULL-AUTO)</span><span className="font-bold text-amber-300">LEFT MOUSE</span>
+              <span className="text-white/50">AIM DOWN SIGHTS</span><span className="font-bold text-amber-300">RIGHT MOUSE</span>
+              <span className="text-white/50">RELOAD</span><span className="font-bold">R</span>
+              <span className="text-white/50">SWAP WEAPON</span><span className="font-bold">1 · 2 · 3 / WHEEL</span>
+              <span className="text-white/50">KNIFE (SLOT 3)</span><span className="font-bold">ONE-HIT GRUNTS</span>
+              <span className="text-white/50">PAUSE / MUTE</span><span className="font-bold">ESC / M</span>
+            </div>
+
+            {/* action bar — stacked rows so buttons never overlap the score */}
+            <div className="mt-6 rounded-md border border-white/10 bg-white/[0.03] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-white/50">
+                  BEST SCORE <span className="ml-1 text-base font-bold text-white">{best.toLocaleString()}</span>
+                </div>
+                <div className="text-[10px] tracking-widest text-white/35">
+                  DESKTOP + MOUSE REQUIRED · CLICK DEPLOY TO LOCK CURSOR
+                </div>
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-3">
+                <Button
+                  onClick={() => setSettingsOpen(true)}
+                  variant="outline"
+                  className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent px-3 text-sm font-bold tracking-[0.2em] text-white hover:bg-white/10"
+                >
+                  SETTINGS
+                </Button>
+                <Button
+                  onClick={() => setScreen('loadout')}
+                  variant="outline"
+                  className="h-12 min-h-[44px] cursor-pointer border-amber-400/40 bg-transparent px-3 text-sm font-bold tracking-[0.2em] text-amber-300 hover:bg-amber-400/10"
+                >
+                  LOADOUT
+                </Button>
+                <Button
+                  onClick={() => setScreen('mp')}
+                  variant="outline"
+                  className="h-12 min-h-[44px] cursor-pointer border-emerald-400/40 bg-transparent px-3 text-sm font-bold tracking-[0.15em] text-emerald-300 hover:bg-emerald-400/10"
+                >
+                  MULTIPLAYER
+                </Button>
+                <Button
+                  onClick={handleDeploy}
+                  className="h-12 min-h-[44px] cursor-pointer bg-amber-400 px-6 text-base font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+                >
+                  DEPLOY SOLO
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================ LOADOUT ============================ */}
+      {phase === 'menu' && screen === 'loadout' && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(70,50,20,0.9),rgba(8,7,5,0.97))]">
+          <div className="max-h-[94vh] w-[880px] max-w-[95vw] overflow-y-auto rounded-lg border border-amber-400/20 bg-black/65 p-7 text-white shadow-2xl backdrop-blur">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // GUN RACK</div>
+                <h1 className="mt-1 text-3xl font-black tracking-[0.12em] drop-shadow-lg">
+                  CHOOSE YOUR <span className="text-amber-300">LOADOUT</span>
+                </h1>
+                <p className="mt-1 text-[12px] text-white/60">
+                  Slot 1 = primary · Slot 2 = M1911 sidearm · Slot 3 = combat knife. Swap with 1 / 2 / 3.
+                </p>
+              </div>
+              <div className="rounded border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-right">
+                <div className="text-[9px] tracking-[0.3em] text-amber-300/70">SELECTED</div>
+                <div className="text-sm font-black tracking-wider text-amber-200">
+                  {WEAPON_SPECS.find((w) => w.id === loadoutId)?.name ?? 'M4A1 CARBINE'}
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-5">
+              <LoadoutPicker selectedId={loadoutId} onPick={pickLoadout} />
+            </div>
+
+            <div className="mt-4 grid gap-2 rounded-md border border-white/10 bg-white/[0.03] p-3 text-[11px] sm:grid-cols-3">
+              <div>
+                <span className="font-bold text-amber-200">2 · M1911 SIDEARM</span>
+                <div className="text-white/50">Semi-auto .45 — 40 dmg, fast swap</div>
+              </div>
+              <div>
+                <span className="font-bold text-amber-200">3 · COMBAT KNIFE</span>
+                <div className="text-white/50">160 dmg slash — one-shots grunts</div>
+              </div>
+              <div>
+                <span className="font-bold text-white/80">EFFECTS</span>
+                <div className="text-white/50">INCENDIARY burns · GL-6 splashes · SCAR-H pierces</div>
+              </div>
+            </div>
+
+            <div className="mt-5 flex gap-3">
+              <Button
+                variant="outline"
+                onClick={() => setScreen('menu')}
+                className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent font-bold tracking-[0.25em] text-white hover:bg-white/10"
+              >
+                BACK
+              </Button>
+              <Button
+                onClick={handleArmUp}
+                className="h-12 min-h-[44px] flex-1 cursor-pointer bg-amber-400 text-base font-bold tracking-[0.3em] text-black hover:bg-amber-300"
+              >
+                ARM UP &amp; DEPLOY SOLO
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================== MULTIPLAYER PANEL ====================== */}
+      {phase === 'menu' && screen === 'mp' && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(20,50,35,0.9),rgba(5,8,6,0.97))]">
+          <div className="w-[560px] max-w-[92vw] rounded-lg border border-emerald-400/20 bg-black/60 p-8 text-white shadow-2xl backdrop-blur">
+            <div className="text-[11px] tracking-[0.5em] text-emerald-300/90">TASK FORCE 141 // SQUAD UPLINK</div>
+            <h1 className="mt-2 text-4xl font-black tracking-[0.12em] drop-shadow-lg">
+              MULTIPLAYER <span className="text-emerald-300">DEPLOY</span>
+            </h1>
+            <p className="mt-2 text-sm leading-relaxed text-white/70">
+              Squad up on the same network. Create a server and share the room code, or enter a
+              code to join. Rooms live in memory on the match host — no accounts, no database.
+              If you reload the page, just re-enter your callsign and join again.
+            </p>
+
+            <div className="mt-5">
+              <div className="mb-1 text-[10px] tracking-[0.3em] text-white/50">CALLSIGN</div>
+              <Input
+                value={callsign}
+                maxLength={16}
+                onChange={(e) => setCallsign(e.target.value)}
+                placeholder="Operator-001"
+                className="h-11 border-white/15 bg-white/[0.06] font-bold tracking-widest text-white"
+                aria-label="Callsign"
+              />
+            </div>
+
+            <div className="mt-5 grid gap-5 sm:grid-cols-2">
+              <div className="rounded-md border border-white/10 bg-white/[0.04] p-4">
+                <div className="text-[11px] font-bold tracking-[0.25em] text-emerald-300">CREATE SERVER</div>
+                <p className="mt-1 text-[11px] leading-relaxed text-white/55">
+                  Generate a room code and lead your team. RED vs BLUE team deathmatch.
+                </p>
+                <div className="mt-3 text-[10px] tracking-[0.25em] text-white/50">TEAM SIZE</div>
+                <div className="mt-1 grid grid-cols-5 gap-1.5">
+                  {([1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as TeamSize[]).map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => applyTeamSize(n)}
+                      className={`h-9 min-h-[36px] cursor-pointer rounded border text-[11px] font-bold tracking-wider transition-colors ${
+                        teamSize === n
+                          ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                          : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+                      }`}
+                    >
+                      {n}v{n}
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-1 text-[10px] tracking-widest text-white/40">
+                  ROOM CAPACITY {teamSize * 2} OPERATORS
+                </div>
+                <div className="mt-3 text-[10px] tracking-[0.25em] text-white/50">BOTS</div>
+                <div className="mt-1 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => applyBots(true)}
+                    className={`h-9 min-h-[36px] flex-1 cursor-pointer rounded border text-[11px] font-bold tracking-widest transition-colors ${
+                      bots
+                        ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                        : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+                    }`}
+                  >
+                    WITH BOTS
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyBots(false)}
+                    className={`h-9 min-h-[36px] flex-1 cursor-pointer rounded border text-[11px] font-bold tracking-widest transition-colors ${
+                      !bots
+                        ? 'border-red-400 bg-red-500/20 text-red-200'
+                        : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+                    }`}
+                  >
+                    NO BOTS
+                  </button>
+                </div>
+                <div className={`mt-1 text-[10px] tracking-widest ${bots ? 'text-white/40' : 'text-red-300/90'}`}>
+                  {bots ? 'AI FILLS BOTH TEAMS' : 'HUMANS ONLY — UNEVEN TEAMS OK'}
+                </div>
+                <Button
+                  onClick={handleCreateSquad}
+                  disabled={mpBusy}
+                  className="mt-3 h-11 min-h-[44px] w-full cursor-pointer bg-emerald-500 font-bold tracking-[0.2em] text-black hover:bg-emerald-400 disabled:opacity-50"
+                >
+                  {mpBusy ? 'CONNECTING…' : 'CREATE'}
+                </Button>
+              </div>
+              <div className="rounded-md border border-white/10 bg-white/[0.04] p-4">
+                <div className="text-[11px] font-bold tracking-[0.25em] text-amber-300">JOIN SERVER</div>
+                <p className="mt-1 text-[11px] leading-relaxed text-white/55">
+                  Enter the 5-character room code from your teammate.
+                </p>
+                <Input
+                  value={joinCode}
+                  maxLength={5}
+                  onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleJoinSquad();
+                  }}
+                  placeholder="ABC12"
+                  className="mt-3 h-11 border-white/15 bg-white/[0.06] text-center text-xl font-black tracking-[0.4em] text-amber-200"
+                  aria-label="Squad code"
+                />
+                <Button
+                  onClick={handleJoinSquad}
+                  disabled={mpBusy}
+                  className="mt-2 h-11 min-h-[44px] w-full cursor-pointer bg-amber-400 font-bold tracking-[0.2em] text-black hover:bg-amber-300 disabled:opacity-50"
+                >
+                  {mpBusy ? 'CONNECTING…' : 'JOIN'}
+                </Button>
+              </div>
+            </div>
+
+            {mpError && (
+              <div className="mt-4 rounded border border-red-500/40 bg-red-950/50 px-3 py-2 text-center text-[12px] font-bold tracking-widest text-red-300">
+                {mpError}
+              </div>
+            )}
+
+            <button
+              onClick={() => {
+                setScreen('menu');
+                setMpError('');
+              }}
+              className="mt-5 cursor-pointer text-[11px] tracking-[0.3em] text-white/45 hover:text-white/80"
+            >
+              ← BACK TO MENU
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ============================ SQUAD LOBBY ============================ */}
+      {phase === 'menu' && screen === 'lobby' && (
+        <div className="absolute inset-0 flex items-center justify-center overflow-y-auto bg-[radial-gradient(ellipse_at_center,rgba(20,50,35,0.9),rgba(5,8,6,0.97))]">
+          <div className="my-auto w-[560px] max-w-[94vw] rounded-lg border border-emerald-400/20 bg-black/60 p-6 text-white shadow-2xl backdrop-blur">
+            <div className="text-center">
+              <div className="text-[11px] tracking-[0.5em] text-emerald-300/90">TEAM LOBBY</div>
+              <div className="mt-2 text-4xl font-black tracking-[0.35em] text-amber-300 drop-shadow-lg sm:text-5xl">
+                {roomCode}
+              </div>
+              <button
+                onClick={copyCode}
+                className="mt-1 cursor-pointer text-[10px] tracking-[0.3em] text-white/50 hover:text-white"
+              >
+                {copied ? '✓ COPIED' : 'CLICK TO COPY CODE'}
+              </button>
+              <div className="mt-2 text-[11px] tracking-[0.25em] text-white/60">
+                {teamSize}v{teamSize} TEAM DEATHMATCH ·{' '}
+                <span className={bots ? 'text-emerald-300' : 'text-red-300'}>
+                  {bots ? 'AI BOTS FILL BOTH TEAMS' : 'HUMANS ONLY'}
+                </span>
+                {!isHost && ' · SET BY HOST'}
+              </div>
+              {isHost && (
+                <button
+                  type="button"
+                  onClick={toggleBots}
+                  className="mt-1 cursor-pointer text-[10px] tracking-[0.3em] text-white/40 hover:text-white/80"
+                >
+                  HOST: TOGGLE BOTS
+                </button>
+              )}
+            </div>
+
+            {/* team columns */}
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              {([
+                { side: 'red' as TeamSide, list: redPlayers, border: 'border-red-500/40', head: 'text-red-300', bg: 'bg-red-950/30' },
+                { side: 'blue' as TeamSide, list: bluePlayers, border: 'border-sky-500/40', head: 'text-sky-300', bg: 'bg-sky-950/30' },
+              ]).map((col) => (
+                <div key={col.side} className={`rounded-md border ${col.border} ${col.bg} p-3`}>
+                  <div className={`mb-2 flex items-center justify-between text-[11px] font-bold tracking-[0.3em] ${col.head}`}>
+                    <span>{col.side.toUpperCase()} TEAM</span>
+                    <span className="text-white/40">{col.list.length}</span>
+                  </div>
+                  {col.list.length === 0 && (
+                    <div className="py-3 text-center text-[10px] tracking-widest text-white/30">
+                      NO OPERATORS
+                    </div>
+                  )}
+                  {col.list.map((p) => (
+                    <div key={p.id} className="border-b border-white/5 py-1.5 last:border-0">
+                      <div className="flex items-center justify-between text-[12px]">
+                        <span className="truncate font-bold tracking-wider text-white/90">
+                          {p.host ? <span className="mr-1 text-amber-300">★</span> : null}
+                          {p.name}
+                          {p.id === netRef.current?.id ? (
+                            <span className="ml-1.5 text-[9px] tracking-widest text-emerald-300">(YOU)</span>
+                          ) : null}
+                        </span>
+                        <span
+                          className={`ml-2 shrink-0 text-[9px] font-bold tracking-widest ${
+                            p.ready ? 'text-emerald-300' : 'text-white/30'
+                          }`}
+                        >
+                          {p.ready ? '✓ READY' : 'NOT READY'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+
+            {/* my operator controls: pick a side + ready up */}
+            <div className="mt-4 rounded-md border border-white/10 bg-white/[0.04] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-[10px] tracking-[0.25em] text-white/50">YOUR TEAM</div>
+                  <div className="mt-1 flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleTeamSwitch('red')}
+                      className={`h-9 min-h-[36px] cursor-pointer rounded border px-4 text-[11px] font-bold tracking-widest transition-colors ${
+                        meTeam === 'red'
+                          ? 'border-red-400 bg-red-500/25 text-red-200'
+                          : 'border-white/15 bg-transparent text-white/55 hover:bg-white/10'
+                      }`}
+                    >
+                      RED
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleTeamSwitch('blue')}
+                      className={`h-9 min-h-[36px] cursor-pointer rounded border px-4 text-[11px] font-bold tracking-widest transition-colors ${
+                        meTeam === 'blue'
+                          ? 'border-sky-400 bg-sky-500/25 text-sky-200'
+                          : 'border-white/15 bg-transparent text-white/55 hover:bg-white/10'
+                      }`}
+                    >
+                      BLUE
+                    </button>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleToggleReady}
+                  className={`h-11 min-h-[44px] flex-1 cursor-pointer rounded border px-6 text-[13px] font-black tracking-[0.25em] transition-colors sm:flex-none ${
+                    iAmReady
+                      ? 'border-emerald-300 bg-emerald-500/30 text-emerald-100'
+                      : 'border-white/25 bg-white/[0.06] text-white hover:bg-white/15'
+                  }`}
+                >
+                  {iAmReady ? '✓ READY' : 'READY UP'}
+                </button>
+              </div>
+              <div className="mt-2 text-[10px] tracking-widest text-white/40">
+                ROOM {lobbyPlayers.length}/{roomCapacity} · PICK ANY SIDE — UNEVEN TEAMS CAN START
+              </div>
+            </div>
+
+            {mpError && (
+              <div className="mt-3 rounded border border-red-500/40 bg-red-950/50 px-3 py-2 text-center text-[12px] font-bold tracking-widest text-red-300">
+                {mpError}
+              </div>
+            )}
+
+            {isHost ? (
+              <Button
+                onClick={handleLobbyDeploy}
+                disabled={!allReady}
+                className="mt-4 h-12 min-h-[44px] w-full cursor-pointer bg-emerald-500 text-base font-bold tracking-[0.3em] text-black hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {allReady ? 'START OPERATION' : `WAITING — ${notReadyCount} NOT READY`}
+              </Button>
+            ) : (
+              <div className="mt-4 flex flex-col items-center gap-1.5">
+                <div className="flex items-center justify-center gap-2 text-[12px] tracking-[0.25em] text-emerald-300/90">
+                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                  {iAmReady ? 'READY — WAITING FOR HOST TO START…' : 'READY UP TO HELP START THE MATCH'}
+                </div>
+              </div>
+            )}
+            {!allReady && (
+              <div className="mt-2 text-center text-[10px] tracking-widest text-amber-300/70">
+                THE MATCH STARTS ONLY WHEN EVERY OPERATOR IS READY
+              </div>
+            )}
+
+            <button
+              onClick={handleLeaveSquad}
+              className="mt-4 block w-full cursor-pointer text-center text-[11px] tracking-[0.3em] text-white/45 hover:text-white/80"
+            >
+              ← LEAVE SQUAD
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ============================= PAUSED ============================= */}
+      {phase === 'paused' && (
+        <div className="absolute inset-0 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+          <div className="w-[420px] max-w-[92vw] rounded-lg border border-white/10 bg-black/70 p-7 text-white shadow-2xl">
+            <h2 className="text-center text-2xl font-bold tracking-[0.4em]">PAUSED</h2>
+            {hud && (
+              <div className="mt-4 grid grid-cols-3 gap-2 text-center text-xs text-white/70">
+                <div><div className="text-lg font-bold text-white">{hud.score}</div>SCORE</div>
+                <div><div className="text-lg font-bold text-white">{hud.kills}</div>KILLS</div>
+                <div><div className="text-lg font-bold text-white">{fmtTime(hud.timeAlive)}</div>TIME</div>
+              </div>
+            )}
+            <div className="mt-5">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>MOUSE SENSITIVITY</span>
+                <span>{settings.sensitivity.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min={0.2}
+                max={3}
+                step={0.05}
+                value={settings.sensitivity}
+                onChange={(e) => updateSetting('sensitivity', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="Mouse sensitivity"
+              />
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="mt-3 w-full cursor-pointer rounded border border-white/20 bg-transparent py-2 text-[12px] font-bold tracking-[0.25em] text-white hover:bg-white/10"
+              >
+                SETTINGS — GRAPHICS · AUDIO · CONTROLS
+              </button>
+            </div>
+            <div className="mt-6 flex flex-col gap-3">
+              {hud?.mpMode && (
+                <div className="text-center text-[11px] tracking-[0.3em] text-emerald-300/80">
+                  SQUAD {hud.squadCode} · {hud.squad.length} OPERATOR{hud.squad.length === 1 ? '' : 'S'}
+                </div>
+              )}
+              <Button
+                onClick={handleResume}
+                className="h-11 min-h-[44px] cursor-pointer bg-amber-400 font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+              >
+                RESUME
+              </Button>
+              <div className="flex gap-3">
+                {!hud?.mpMode || isHostRef.current ? (
+                  <Button
+                    variant="outline"
+                    onClick={handleRestart}
+                    className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
+                  >
+                    RESTART
+                  </Button>
+                ) : null}
+                {hud?.mpMode ? (
+                  <Button
+                    variant="outline"
+                    onClick={handleLeaveSquad}
+                    className="h-11 min-h-[44px] flex-1 cursor-pointer border-red-400/30 bg-transparent font-bold tracking-widest text-red-300 hover:bg-red-500/10"
+                  >
+                    LEAVE SQUAD
+                  </Button>
+                ) : null}
+                <Button
+                  variant="outline"
+                  onClick={toggleMute}
+                  className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
+                >
+                  {muted ? 'UNMUTE' : 'MUTE'}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================== DEAD ============================== */}
+      {phase === 'dead' && hud?.mpMode && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(90,0,0,0.55),rgba(5,0,0,0.92))]">
+          <div className="w-[460px] max-w-[92vw] rounded-lg border border-red-500/20 bg-black/70 p-8 text-center text-white shadow-2xl">
+            <div className="text-[11px] tracking-[0.5em] text-red-400/90">K.I.A.</div>
+            <h2 className="mt-2 text-3xl font-black tracking-[0.15em] text-red-100 drop-shadow-lg">
+              YOU WERE KILLED
+            </h2>
+            <div className="mt-1 text-sm text-white/60">
+              Eliminated by <span className="font-bold text-red-300">{hud.killedBy || 'OpFor'}</span>
+            </div>
+            <div className="mt-5 flex items-center justify-center gap-3">
+              <span className="inline-block h-2.5 w-2.5 animate-pulse rounded-full bg-red-400" />
+              <span className="text-lg font-bold tracking-[0.3em] text-amber-300">
+                REDEPLOY IN {Math.max(1, Math.ceil(hud.respawnIn))}s
+              </span>
+            </div>
+            <div className="mt-4 rounded-md border border-white/10 bg-white/[0.04] p-3">
+              <div className="mb-1.5 text-[10px] tracking-[0.3em] text-white/50">SWAP LOADOUT — SLOT 1 PRIMARY</div>
+              <LoadoutPicker compact selectedId={loadoutId} onPick={pickLoadout} />
+              <div className="mt-1.5 text-[9px] tracking-widest text-white/40">
+                APPLIES ON YOUR NEXT REDEPLOY · SCORE {hud.score.toLocaleString()} · KILLS {hud.kills}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {phase === 'dead' && !(hud?.mpMode ?? false) && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(90,0,0,0.6),rgba(5,0,0,0.95))]">
+          <div className="w-[520px] max-w-[92vw] rounded-lg border border-red-500/20 bg-black/70 p-8 text-center text-white shadow-2xl">
+            <div className="text-[11px] tracking-[0.5em] text-red-400/90">K.I.A.</div>
+            <h2 className="mt-2 text-4xl font-black tracking-[0.15em] text-red-100 drop-shadow-lg">
+              YOU WERE KILLED
+            </h2>
+            <div className="mt-1 text-sm text-white/60">
+              Eliminated by <span className="font-bold text-red-300">{deathStats?.killedBy ?? hud?.killedBy ?? 'OpFor'}</span>
+            </div>
+
+            {deathStats && (
+              <div className="mt-6 grid grid-cols-2 gap-3 text-left sm:grid-cols-4">
+                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+                  <div className="text-xl font-bold">{deathStats.score.toLocaleString()}</div>
+                  <div className="text-[10px] tracking-[0.2em] text-white/50">SCORE</div>
+                </div>
+                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+                  <div className="text-xl font-bold">{deathStats.kills}</div>
+                  <div className="text-[10px] tracking-[0.2em] text-white/50">KILLS</div>
+                </div>
+                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+                  <div className="text-xl font-bold">{fmtTime(deathStats.timeAlive)}</div>
+                  <div className="text-[10px] tracking-[0.2em] text-white/50">SURVIVED</div>
+                </div>
+                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+                  <div className="text-xl font-bold">{deathStats.bossKills}</div>
+                  <div className="text-[10px] tracking-[0.2em] text-white/50">BOSSES</div>
+                </div>
+              </div>
+            )}
+
+            {/* 5-second loadout-change window */}
+            <div className="mt-5 flex items-center justify-center gap-3">
+              <span className="inline-block h-2.5 w-2.5 animate-pulse rounded-full bg-red-400" />
+              <span className="text-lg font-bold tracking-[0.3em] text-amber-300">
+                CHANGE LOADOUT — {Math.max(1, Math.ceil(hud?.respawnIn ?? 1))}s
+              </span>
+            </div>
+            <div className="mt-3 rounded-md border border-white/10 bg-white/[0.04] p-3">
+              <LoadoutPicker compact selectedId={loadoutId} onPick={pickLoadout} />
+              <div className="mt-1.5 text-[9px] tracking-widest text-white/40">
+                SLOT 1 PRIMARY · SIDEARM + KNIFE ALWAYS CARRIED
+              </div>
+            </div>
+
+            <div className="mt-3 text-xs text-amber-300/80">
+              NEW HOSTILE VARIANTS HAVE BREACHED THE ZONE. BEST: {best.toLocaleString()}
+            </div>
+
+            <Button
+              onClick={handleRestart}
+              className="mt-5 h-12 min-h-[44px] w-full cursor-pointer bg-red-600 px-10 text-base font-bold tracking-[0.3em] text-white hover:bg-red-500"
+            >
+              REDEPLOY NOW
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* ============================ SETTINGS ============================ */}
+      {settingsOpen && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 backdrop-blur-sm">
+          <div className="max-h-[92vh] w-[540px] max-w-[94vw] overflow-y-auto rounded-lg border border-white/10 bg-black/85 p-7 text-white shadow-2xl">
+            <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // LOADOUT CONFIG</div>
+            <h2 className="mt-1 text-2xl font-black tracking-[0.25em]">SETTINGS</h2>
+
+            {/* CONTROLS */}
+            <div className="mt-5 text-[10px] tracking-[0.3em] text-white/40">CONTROLS</div>
+            <div className="mt-2">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>MOUSE SENSITIVITY</span>
+                <span>{settings.sensitivity.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min={0.2}
+                max={3}
+                step={0.05}
+                value={settings.sensitivity}
+                onChange={(e) => updateSetting('sensitivity', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="Mouse sensitivity"
+              />
+            </div>
+            <label className="mt-3 flex cursor-pointer items-center gap-3 text-[12px] tracking-[0.15em] text-white/80">
+              <input
+                type="checkbox"
+                checked={settings.invertY}
+                onChange={(e) => updateSetting('invertY', e.target.checked)}
+                className="h-4 w-4 cursor-pointer accent-amber-400"
+              />
+              INVERT Y-AXIS
+            </label>
+
+            {/* VIEW & AUDIO */}
+            <div className="mt-5 text-[10px] tracking-[0.3em] text-white/40">VIEW &amp; AUDIO</div>
+            <div className="mt-2">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>FIELD OF VIEW</span>
+                <span>{settings.fov}&deg;</span>
+              </div>
+              <input
+                type="range"
+                min={60}
+                max={110}
+                step={1}
+                value={settings.fov}
+                onChange={(e) => updateSetting('fov', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="Field of view"
+              />
+            </div>
+            <div className="mt-3">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>MASTER VOLUME</span>
+                <span>{Math.round(settings.volume * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={settings.volume}
+                onChange={(e) => updateSetting('volume', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="Master volume"
+              />
+            </div>
+
+            {/* GRAPHICS */}
+            <div className="mt-5 text-[10px] tracking-[0.3em] text-white/40">GRAPHICS</div>
+            <div className="mt-2 grid grid-cols-4 gap-2">
+              {(['low', 'medium', 'high', 'ultra'] as QualityPreset[]).map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => updateSetting('quality', q)}
+                  className={`h-9 min-h-[36px] cursor-pointer rounded border text-[11px] font-bold tracking-widest transition-colors ${
+                    settings.quality === q
+                      ? 'border-amber-400 bg-amber-400 text-black'
+                      : 'border-white/15 bg-transparent text-white/70 hover:bg-white/10'
+                  }`}
+                >
+                  {q.toUpperCase()}
+                </button>
+              ))}
+            </div>
+            <label className="mt-3 flex cursor-pointer items-center gap-3 text-[12px] tracking-[0.15em] text-white/80">
+              <input
+                type="checkbox"
+                checked={settings.shadows}
+                onChange={(e) => updateSetting('shadows', e.target.checked)}
+                className="h-4 w-4 cursor-pointer accent-amber-400"
+              />
+              SUN SHADOWS
+            </label>
+            <div className="mt-3">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>RENDER DISTANCE</span>
+                <span>{settings.renderDistance} M</span>
+              </div>
+              <input
+                type="range"
+                min={120}
+                max={380}
+                step={5}
+                value={settings.renderDistance}
+                onChange={(e) => updateSetting('renderDistance', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="Render distance"
+              />
+            </div>
+            <label className="mt-3 flex cursor-pointer items-center gap-3 text-[12px] tracking-[0.15em] text-white/80">
+              <input
+                type="checkbox"
+                checked={settings.showFps}
+                onChange={(e) => updateSetting('showFps', e.target.checked)}
+                className="h-4 w-4 cursor-pointer accent-amber-400"
+              />
+              SHOW FPS COUNTER
+            </label>
+
+            <div className="mt-6 flex gap-3">
+              <Button
+                variant="outline"
+                onClick={() => setSettings(DEFAULT_SETTINGS)}
+                className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
+              >
+                RESET DEFAULTS
+              </Button>
+              <Button
+                onClick={() => setSettingsOpen(false)}
+                className="h-11 min-h-[44px] flex-1 cursor-pointer bg-amber-400 font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+              >
+                BACK
+              </Button>
+            </div>
+            <div className="mt-3 text-center text-[10px] tracking-widest text-white/35">
+              SETTINGS APPLY INSTANTLY AND ARE SAVED ON THIS DEVICE
+            </div>
+          </div>
+        </div>
+      )}
+
+      <style jsx global>{`
+        .hitmarker-anim {
+          animation: hm-pop 0.22s ease-out forwards;
+        }
+        @keyframes hm-pop {
+          0% { transform: translate(-50%, -50%) scale(1.5); opacity: 0; }
+          30% { opacity: 1; }
+          100% { transform: translate(-50%, -50%) scale(0.9); opacity: 0; }
+        }
+        .msg-anim {
+          animation: msg-in 0.35s ease-out;
+        }
+        @keyframes msg-in {
+          from { transform: translate(-50%, 8px); opacity: 0; }
+          to { transform: translate(-50%, 0); opacity: 1; }
+        }
+        .dmg-fade {
+          animation: dmg-out 1.1s ease-out forwards;
+        }
+        @keyframes dmg-out {
+          from { opacity: 0.95; }
+          to { opacity: 0; }
+        }
+      `}</style>
+    </div>
+  );
+}

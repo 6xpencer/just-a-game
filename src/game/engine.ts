@@ -33,10 +33,19 @@ import {
   type PickupKind,
   type Team,
 } from './entities';
-import { NetClient, type LobbyPlayer, type NetDieMsg, type NetHitReport, type NetPkDmgMsg, type NetShotMsg } from './net';
+import { NetClient, type LobbyPlayer, type NetDieMsg, type NetHitReport, type NetPkDmgMsg, type NetScoreMsg, type NetShotMsg, type ScoreRow } from './net';
 import { SoundEngine } from './audio';
 
-export type GamePhase = 'menu' | 'playing' | 'paused' | 'dead';
+export type GamePhase = 'menu' | 'playing' | 'paused' | 'dead' | 'ended';
+
+export type { ScoreRow } from './net';
+
+export interface MatchResult {
+  winner: 'red' | 'blue' | 'draw';
+  red: number;
+  blue: number;
+  board: ScoreRow[];
+}
 
 export interface RadarDot {
   dx: number; // east offset meters
@@ -123,6 +132,9 @@ export interface HudSnapshot {
   myTeam: TeamSide;
   teamRed: number;
   teamBlue: number;
+  matchTime: number; // seconds left (-1 = no limit)
+  scoreboardOpen: boolean;
+  board: ScoreRow[];
   // loadout / weapons
   weaponName: string;
   weaponMode: string;
@@ -152,6 +164,7 @@ export interface EngineEvents {
   onPhase(p: GamePhase): void;
   onDeathStats(s: DeathStats): void;
   onFirePing(angleDeg: number, big: boolean): void;
+  onMatchEnd(r: MatchResult): void;
 }
 
 const EYE_STAND = 1.66;
@@ -163,6 +176,12 @@ const SPRINT_SPEED = 8.3;
 const CROUCH_SPEED = 2.4;
 const PLAYER_RADIUS = 0.42;
 const DEFAULT_FOV = 74;
+
+/** Callsigns for AI team bots (stable across their respawns). */
+const BOT_NAMES: Record<TeamSide, string[]> = {
+  red: ['VIPER', 'HAVOC', 'DAGGER', 'FALCON', 'SABER', 'JACKAL', 'MAMBA', 'ONYX', 'TITAN', 'RICO'],
+  blue: ['GHOST', 'REAPER', 'WOLF', 'COBRA', 'BLITZ', 'NOMAD', 'FROST', 'ECHO', 'PYRO', 'RAVEN'],
+};
 
 interface SpawnQueueItem {
   t: number;
@@ -239,6 +258,17 @@ export class Game {
   private teamSize = 2;
   private teamScores = { red: 0, blue: 0 };
   private killedById = '';
+  /** Match clock: limit in seconds (0 = none) + seconds left. */
+  private timeLimit = 0;
+  private timeLeft = 0;
+  private matchOver = false;
+  private scoreAccum = 0;
+  /** TAB scoreboard. */
+  private scoreboardOpen = false;
+  private lastBoard: ScoreRow[] = [];
+  /** Team-bot scoreboard stats, keyed by stable statKey (survives respawns). */
+  private botStats = new Map<string, { name: string; team: TeamSide; kills: number; deaths: number }>();
+  private botSeq: Record<TeamSide, number> = { red: 0, blue: 0 };
   /** Delayed actions (bullet flight time), processed by the game loop. */
   private scheduled: { t: number; fn: () => void }[] = [];
 
@@ -334,7 +364,10 @@ export class Game {
   // ------------------------------------------------------------------- input
 
   private onKeyDown = (e: KeyboardEvent) => {
-    if (e.code === 'Tab') e.preventDefault();
+    if (e.code === 'Tab') {
+      e.preventDefault();
+      this.scoreboardOpen = true; // hold TAB for the team scoreboard
+    }
     this.keys.add(e.code);
     if (e.code === 'KeyR') this.reloadQueued = true;
     if (e.code === 'Digit1' && this.phase === 'playing') this.weapon.switchTo(0);
@@ -348,6 +381,7 @@ export class Game {
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
+    if (e.code === 'Tab') this.scoreboardOpen = false;
     this.keys.delete(e.code);
   };
 
@@ -430,7 +464,7 @@ export class Game {
   startMultiplayer(
     net: NetClient,
     role: 'host' | 'client',
-    opts: { bots: boolean; teamSize: number; team: TeamSide; roster: LobbyPlayer[] }
+    opts: { bots: boolean; teamSize: number; team: TeamSide; timeLimit: number; roster: LobbyPlayer[] }
   ) {
     this.net = net;
     this.netMode = role;
@@ -439,6 +473,12 @@ export class Game {
     this.botsEnabled = opts.bots;
     this.teamSize = THREE.MathUtils.clamp(Math.round(opts.teamSize), 1, 10);
     this.myTeam = opts.team;
+    this.timeLimit = Math.min(3600, Math.max(0, Math.round(opts.timeLimit)));
+    this.timeLeft = this.timeLimit;
+    this.matchOver = false;
+    this.lastBoard = [];
+    this.botStats.clear();
+    this.botSeq = { red: 0, blue: 0 };
     net.bindEngine({
       onPlayersState: (l) => this.onNetPlayersState(l),
       onSnap: (l) => this.onNetSnap(l),
@@ -454,6 +494,7 @@ export class Game {
       onPkDmg: (m) => this.onNetPkDmg(m),
       onPkill: (m) => this.onNetPkill(m),
       onScore: (m) => this.onNetScore(m),
+      onEnded: () => this.onNetEnded(),
       onRestart: () => {
         if (this.phase !== 'menu') this.restart();
       },
@@ -493,6 +534,12 @@ export class Game {
     this.teamScores = { red: 0, blue: 0 };
     this.myTeam = 'red';
     this.teamSize = 2;
+    this.timeLimit = 0;
+    this.timeLeft = 0;
+    this.matchOver = false;
+    this.lastBoard = [];
+    this.botStats.clear();
+    this.botSeq = { red: 0, blue: 0 };
     for (const rp of this.remotePlayers.values()) {
       this.world.scene.remove(rp.group);
       rp.dispose();
@@ -604,8 +651,16 @@ export class Game {
   }
 
   private bumpTeamScore(side: TeamSide) {
+    if (this.matchOver) return; // the clock ran out — the result is final
     this.teamScores[side]++;
-    if (this.netMode === 'host') this.net?.sendScore({ red: this.teamScores.red, blue: this.teamScores.blue });
+    if (this.netMode === 'host') {
+      this.net?.sendScore({
+        red: this.teamScores.red,
+        blue: this.teamScores.blue,
+        t: this.timeLimit > 0 ? Math.ceil(this.timeLeft) : undefined,
+        board: this.buildBoard(),
+      });
+    }
   }
 
   /** Select the primary weapon for the next deploy (loadout screen / death screen). */
@@ -627,6 +682,16 @@ export class Game {
   toggleMute(): boolean {
     this.sfx.setMuted(!this.sfx.isMuted);
     return this.sfx.isMuted;
+  }
+
+  /** QA: force the match clock (seconds) — used to verify the time limit. */
+  debugSetTime(seconds: number) {
+    if (this.netMode !== 'off') this.timeLeft = Math.max(0, seconds);
+  }
+
+  /** QA: host-only — end the match right now (win/defeat by score). */
+  debugForceEnd() {
+    if (this.netMode === 'host') this.finishMatch();
   }
 
   /** Debug/verification probe. */
@@ -731,7 +796,18 @@ export class Game {
     this.pityDrop = false;
     this.pendingShots.length = 0;
     this.respawnT = -1;
-    if (this.netMode === 'off') this.teamScores = { red: 0, blue: 0 };
+    if (this.netMode === 'off') {
+      this.teamScores = { red: 0, blue: 0 };
+    } else {
+      // fresh team match: reset the scoreboard, the clock and the bot K/D table
+      this.teamScores = { red: 0, blue: 0 };
+      this.timeLeft = this.timeLimit;
+      this.matchOver = false;
+      this.lastBoard = [];
+      this.botStats.clear();
+      this.botSeq = { red: 0, blue: 0 };
+      this.scoreAccum = 0;
+    }
 
     this.weapon.equipLoadout(this.primaryId);
     if (this.netMode === 'off') {
@@ -763,9 +839,31 @@ export class Game {
     const e = new Enemy(kind, this.teamSpawnPos(side));
     e.netId = this.netIdSeq++;
     e.setTeamVisual(side);
+    // stable scoreboard identity across respawns
+    const seq = ++this.botSeq[side];
+    const statKey = `${side[0]}b${seq}`;
+    e.statKey = statKey;
+    if (!this.botStats.has(statKey)) {
+      this.botStats.set(statKey, {
+        name: BOT_NAMES[side][(seq - 1) % BOT_NAMES[side].length],
+        team: side,
+        kills: 0,
+        deaths: 0,
+      });
+    }
     this.enemies.push(e);
     this.world.scene.add(e.group);
     return e;
+  }
+
+  /** A human just took a bot's slot — quietly retire one bot of that side. */
+  private freeBotSlot(side: TeamSide) {
+    const idx = this.enemies.findIndex((e) => e.team === side && e.isAlive && !!e.statKey);
+    if (idx < 0) return;
+    const e = this.enemies[idx];
+    this.world.scene.remove(e.group);
+    e.dispose();
+    this.enemies.splice(idx, 1);
   }
 
   private spawnInitialEnemies() {
@@ -1212,6 +1310,17 @@ export class Game {
       this.events.onKillFeed(`${kname} eliminated ${e.kindName()}`, head);
     }
 
+    // scoreboard: victim bot death + killer-bot credit
+    if ((e.team === 'red' || e.team === 'blue') && e.statKey) {
+      const rec = this.botStats.get(e.statKey);
+      if (rec) rec.deaths++;
+    }
+    if (isBotId(kid)) {
+      const ke = this.enemies.find((x) => x.netId === botNetId(kid));
+      const krec = ke?.statKey ? this.botStats.get(ke.statKey) : undefined;
+      if (krec) krec.kills++;
+    }
+
     // the host owns drops, respawn scheduling and relays
     if (this.netMode !== 'client') {
       if (this.netMode === 'host') {
@@ -1411,6 +1520,90 @@ export class Game {
     this.events.onCenterMsg('REDEPLOYED', 'Back in the fight');
   }
 
+  // ------------------------------------------------------------- match flow
+
+  /** Build the TAB scoreboard (host authority; mirrors players + team bots). */
+  private buildBoard(): ScoreRow[] {
+    const rows: ScoreRow[] = [
+      {
+        id: this.meId,
+        name: this.net?.name || 'YOU',
+        team: this.myTeam,
+        kills: this.kills,
+        deaths: this.deathCount,
+        bot: false,
+        host: this.netMode === 'host',
+        alive: this.hp > 0,
+      },
+    ];
+    for (const rp of this.remotePlayers.values()) {
+      rows.push({
+        id: rp.id,
+        name: rp.name,
+        team: rp.team,
+        kills: rp.kills,
+        deaths: rp.deaths,
+        bot: false,
+        host: rp.isHost,
+        alive: rp.alive,
+      });
+    }
+    for (const [key, rec] of this.botStats) {
+      const alive = this.enemies.some((e) => e.isAlive && e.statKey === key);
+      rows.push({ id: key, name: rec.name, team: rec.team, kills: rec.kills, deaths: rec.deaths, bot: true, host: false, alive });
+    }
+    return rows;
+  }
+
+  /** Time limit reached — crown the winner by total team kills. */
+  private finishMatch() {
+    if (this.matchOver) return;
+    const winner: 'red' | 'blue' | 'draw' =
+      this.teamScores.red > this.teamScores.blue
+        ? 'red'
+        : this.teamScores.blue > this.teamScores.red
+          ? 'blue'
+          : 'draw';
+    const board = this.buildBoard();
+    this.endMatch(winner, board);
+    this.net?.sendScore({
+      red: this.teamScores.red,
+      blue: this.teamScores.blue,
+      t: 0,
+      end: true,
+      winner,
+      board,
+    });
+  }
+
+  /** Freeze the battlefield and show VICTORY / DEFEAT. */
+  private endMatch(winner: 'red' | 'blue' | 'draw', board: ScoreRow[]) {
+    if (this.phase === 'ended') return;
+    this.matchOver = true;
+    this.timeLeft = 0;
+    this.fireHeld = false;
+    this.adsHeld = false;
+    this.respawnT = -1;
+    this.scoreboardOpen = false;
+    if (document.pointerLockElement) document.exitPointerLock();
+    this.setPhase('ended');
+    this.events.onMatchEnd({ winner, red: this.teamScores.red, blue: this.teamScores.blue, board });
+  }
+
+  /** Match over — tear down the battlefield but keep the squad connected. */
+  returnToLobby() {
+    this.matchOver = false;
+    this.respawnT = -1;
+    this.pendingShots.length = 0;
+    this.scheduled.length = 0;
+    this.clearEntities();
+    this.hp = 100;
+    this.fireHeld = false;
+    this.adsHeld = false;
+    if (document.pointerLockElement) document.exitPointerLock();
+    this.setPhase('menu');
+  }
+
   // ------------------------------------------------- multiplayer internals
 
   /** Route AI/bot damage to the right combatant (players, operators, bots). */
@@ -1486,6 +1679,7 @@ export class Game {
       hp: Math.round(Math.max(0, this.hp)),
       alive: this.hp > 0,
       kills: this.kills,
+      deaths: this.deathCount,
       team: this.myTeam,
     });
   }
@@ -1537,6 +1731,10 @@ export class Game {
         rp = new RemotePlayer(s.id, s.n || 'Operator', !!s.host, new THREE.Vector3(s.x, s.y, s.z));
         this.remotePlayers.set(s.id, rp);
         this.world.scene.add(rp.group);
+        // a human slid into a running match — retire one of that side's bots
+        if (this.netMode === 'host' && this.botsEnabled) {
+          this.freeBotSlot(s.team === 'blue' ? 'blue' : 'red');
+        }
       }
       rp.applyState(s);
       rp.setTeam(s.team ?? 'red', this.myTeam);
@@ -1766,10 +1964,19 @@ export class Game {
     if (team) this.bumpTeamScore(team);
   }
 
-  /** Clients: the host rebroadcast the authoritative team score. */
-  private onNetScore(m: { red: number; blue: number }) {
+  /** Clients: the host broadcasts the authoritative score + match clock. */
+  private onNetScore(m: NetScoreMsg) {
     if (this.netMode !== 'client') return;
     this.teamScores = { red: m.red | 0, blue: m.blue | 0 };
+    if (typeof m.t === 'number') this.timeLeft = Math.max(0, m.t);
+    if (m.board) this.lastBoard = m.board;
+    if (m.end) this.endMatch(m.winner ?? 'draw', m.board ?? this.lastBoard);
+  }
+
+  /** The host sent everyone back to the lobby after a match. */
+  private onNetEnded() {
+    if (this.netMode === 'off') return;
+    this.returnToLobby();
   }
 
   /** PvP damage validated by the host, applied by the victim's own client. */
@@ -2078,6 +2285,26 @@ export class Game {
 
       // network ticks
       if (this.netMode !== 'off' && this.net) {
+        // match clock — host authoritative, mirrored (and smoothed) on clients
+        if (!this.matchOver && this.timeLimit > 0) {
+          this.timeLeft = Math.max(0, this.timeLeft - dt);
+          if (this.netMode === 'host') {
+            if (this.timeLeft <= 0) {
+              this.finishMatch();
+            } else {
+              this.scoreAccum += dt;
+              if (this.scoreAccum >= 2) {
+                this.scoreAccum = 0;
+                this.net.sendScore({
+                  red: this.teamScores.red,
+                  blue: this.teamScores.blue,
+                  t: Math.ceil(this.timeLeft),
+                  board: this.buildBoard(),
+                });
+              }
+            }
+          }
+        }
         this.stateAccum += dt;
         if (this.stateAccum >= 1 / 15) {
           this.stateAccum = 0;
@@ -2188,6 +2415,9 @@ export class Game {
       myTeam: this.myTeam,
       teamRed: this.teamScores.red,
       teamBlue: this.teamScores.blue,
+      matchTime: this.netMode !== 'off' && this.timeLimit > 0 ? Math.ceil(this.timeLeft) : -1,
+      scoreboardOpen: this.scoreboardOpen,
+      board: this.netMode !== 'off' ? (this.netMode === 'host' ? this.buildBoard() : this.lastBoard) : [],
       weaponName: spec.name,
       weaponMode: spec.melee ? 'MELEE' : spec.mode.toUpperCase(),
       weaponCaliber: spec.caliber,
@@ -2206,7 +2436,7 @@ export class Game {
     this.raf = requestAnimationFrame(this.loop);
     const dt = Math.min(0.05, this.clock.getDelta());
     if (dt > 0) this.fpsSmooth += (1 / dt - this.fpsSmooth) * 0.08;
-    if (this.phase === 'paused') {
+    if (this.phase === 'paused' || this.phase === 'ended') {
       this.render();
       return;
     }

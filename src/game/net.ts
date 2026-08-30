@@ -80,6 +80,30 @@ export interface LobbyPlayer {
 
 export type TeamSize = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
 
+/** One operator/bot row on the TAB scoreboard (host-authoritative). */
+export interface ScoreRow {
+  id: string; // player socket id or bot stat key
+  name: string;
+  team: 'red' | 'blue';
+  kills: number;
+  deaths: number;
+  bot: boolean;
+  host: boolean;
+  alive: boolean;
+}
+
+/** Authoritative match-state broadcast (host → clients, ~every 2s + on kills). */
+export interface NetScoreMsg {
+  red: number;
+  blue: number;
+  /** Seconds left on the match clock. */
+  t?: number;
+  /** True when the time limit expired — the match is over. */
+  end?: boolean;
+  winner?: 'red' | 'blue' | 'draw';
+  board?: ScoreRow[];
+}
+
 export interface NetEngineHandlers {
   onPlayersState(list: NetPlayerState[]): void;
   onSnap(list: NetEnemySnap[]): void;
@@ -97,8 +121,10 @@ export interface NetEngineHandlers {
   onPkDmg(m: NetPkDmgMsg): void;
   /** Host: relayed player-vs-player kill (team scoring). */
   onPkill(m: { kid?: string }): void;
-  /** Clients: authoritative team score from the host. */
-  onScore(m: { red: number; blue: number }): void;
+  /** Clients: authoritative team score / match clock from the host. */
+  onScore(m: NetScoreMsg): void;
+  /** Match ended — the host sent everyone back to the lobby. */
+  onEnded(): void;
 }
 
 interface JoinAck {
@@ -110,6 +136,7 @@ interface JoinAck {
   started?: boolean;
   bots?: boolean;
   teamSize?: number;
+  timeLimit?: number;
 }
 
 export class NetClient {
@@ -121,12 +148,14 @@ export class NetClient {
   connected = false;
 
   // lobby-level callbacks (React)
-  onLobby: (players: LobbyPlayer[], bots?: boolean, teamSize?: number) => void = () => undefined;
+  onLobby: (players: LobbyPlayer[], bots?: boolean, teamSize?: number, timeLimit?: number) => void = () => undefined;
   onBots: (bots: boolean) => void = () => undefined;
   onPromoted: (isHost: boolean) => void = () => undefined;
   onStart: () => void = () => undefined;
   onStartError: (error: string) => void = () => undefined;
   onDisbanded: () => void = () => undefined;
+  /** Match ended — host sent everyone back to the lobby. */
+  onEnded: () => void = () => undefined;
 
   private engine: NetEngineHandlers | null = null;
   private pendingJoin: ((ack: JoinAck) => void) | null = null;
@@ -157,8 +186,8 @@ export class NetClient {
         this.pendingJoin = null;
       }
     });
-    this.socket.on('mp:players', (m: { players: LobbyPlayer[]; bots?: boolean; teamSize?: number }) => {
-      this.onLobby(m.players, m.bots, m.teamSize);
+    this.socket.on('mp:players', (m: { players: LobbyPlayer[]; bots?: boolean; teamSize?: number; timeLimit?: number }) => {
+      this.onLobby(m.players, m.bots, m.teamSize, m.timeLimit);
       if (typeof m.bots === 'boolean') this.onBots(m.bots);
     });
     this.socket.on('mp:bots', (m: { bots: boolean }) => this.onBots(!!m.bots));
@@ -179,7 +208,11 @@ export class NetClient {
       this.engine?.onFeed(m.text, m.head);
     });
     this.socket.on('mp:pkill', (m: { kid?: string }) => this.engine?.onPkill(m));
-    this.socket.on('e:score', (m: { red: number; blue: number }) => this.engine?.onScore(m));
+    this.socket.on('e:score', (m: NetScoreMsg) => this.engine?.onScore(m));
+    this.socket.on('mp:ended', () => {
+      this.onEnded();
+      this.engine?.onEnded();
+    });
 
     // in-game relays
     this.socket.on('mp:ps', (m: { list: NetPlayerState[] }) => this.engine?.onPlayersState(m.list));
@@ -218,15 +251,15 @@ export class NetClient {
     });
   }
 
-  create(name: string, bots = true, teamSize: TeamSize = 2): Promise<JoinAck> {
-    return this.joinOp('mp:create', name, '', bots, teamSize);
+  create(name: string, bots = true, teamSize: TeamSize = 2, timeLimit = 600): Promise<JoinAck> {
+    return this.joinOp('mp:create', name, '', bots, teamSize, timeLimit);
   }
 
   join(code: string, name: string): Promise<JoinAck> {
     return this.joinOp('mp:join', name, code);
   }
 
-  private joinOp(ev: string, name: string, code: string, bots = true, teamSize: TeamSize = 2): Promise<JoinAck> {
+  private joinOp(ev: string, name: string, code: string, bots = true, teamSize: TeamSize = 2, timeLimit = 600): Promise<JoinAck> {
     return new Promise((resolve) => {
       const timer = window.setTimeout(() => {
         if (this.pendingJoin) {
@@ -244,7 +277,7 @@ export class NetClient {
         }
         resolve(ack);
       };
-      this.socket.emit(ev, { name, code, bots, teamSize });
+      this.socket.emit(ev, { name, code, bots, teamSize, timeLimit });
     });
   }
 
@@ -268,6 +301,16 @@ export class NetClient {
   /** Host toggles the AI-bots room option (lobby only). */
   setBots(bots: boolean) {
     this.socket.emit('mp:bots', { bots });
+  }
+
+  /** Host picks the match time limit (lobby only, seconds). */
+  setTimeLimit(seconds: number) {
+    this.socket.emit('mp:time', { timeLimit: seconds });
+  }
+
+  /** Host: the match is over — send every operator back to the lobby. */
+  sendEnd() {
+    this.socket.emit('mp:end', {});
   }
 
   /** Lobby: pick a side (RED / BLUE) — free choice, teams may be uneven. */
@@ -335,8 +378,8 @@ export class NetClient {
     this.socket.emit('p:pkdmg', m);
   }
 
-  /** Host → everyone: authoritative team score. */
-  sendScore(m: { red: number; blue: number }) {
+  /** Host → everyone: authoritative team score + match clock + scoreboard. */
+  sendScore(m: NetScoreMsg) {
     this.socket.emit('e:score', m);
   }
 

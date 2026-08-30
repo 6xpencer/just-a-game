@@ -156,6 +156,8 @@ export class Enemy {
 
   // multiplayer / multi-target
   netId = 0;
+  /** Stable scoreboard key across respawns (team-deathmatch bots only). */
+  statKey = '';
   protected targetIdx = 0;
   protected retargetT = 0;
   protected tgt: CombatTarget | null = null;
@@ -1515,6 +1517,7 @@ export interface NetPlayerState {
   hp: number;
   alive: boolean;
   kills?: number;
+  deaths?: number;
   host?: boolean;
   team?: 'red' | 'blue';
 }
@@ -1625,6 +1628,7 @@ export class RemotePlayer {
   alive = true;
   hp = 100;
   kills = 0;
+  deaths = 0;
   readonly group = new THREE.Group();
   private netPos = new THREE.Vector3();
   private netYaw = 0;
@@ -1766,6 +1770,7 @@ export class RemotePlayer {
     this.hp = s.hp;
     this.alive = s.alive;
     this.kills = s.kills ?? this.kills;
+    this.deaths = s.deaths ?? this.deaths;
     if (s.team === 'red' || s.team === 'blue') this.team = s.team;
     this.group.visible = s.alive;
     if (this.hp !== this.lastHpDrawn) this.drawPlate();

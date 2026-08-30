@@ -34,6 +34,8 @@ interface Room {
   bots: boolean;
   /** Players per side (1..10). */
   teamSize: number;
+  /** Match time limit in seconds (default 10 min). */
+  timeLimit: number;
 }
 
 const rooms = new Map<string, Room>();
@@ -61,6 +63,11 @@ const clampTeamSize = (v: unknown): number => {
   return Number.isFinite(n) ? Math.min(10, Math.max(1, n)) : 2;
 };
 
+const clampTimeLimit = (v: unknown): number => {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) ? Math.min(3600, Math.max(60, n)) : 600;
+};
+
 function playersPayload(room: Room) {
   return {
     players: [...room.players.values()].map((p) => ({
@@ -72,6 +79,7 @@ function playersPayload(room: Room) {
     })),
     bots: room.bots,
     teamSize: room.teamSize,
+    timeLimit: room.timeLimit,
     started: room.started,
   };
 }
@@ -117,7 +125,7 @@ io.on('connection', (socket) => {
 
   // ------------------------------------------------------------ lobby
 
-  socket.on('mp:create', (msg?: { name?: string; bots?: boolean; teamSize?: number }) => {
+  socket.on('mp:create', (msg?: { name?: string; bots?: boolean; teamSize?: number; timeLimit?: number }) => {
     leaveRoom();
     const code = genCode();
     const r: Room = {
@@ -126,6 +134,7 @@ io.on('connection', (socket) => {
       started: false,
       bots: msg?.bots !== false,
       teamSize: clampTeamSize(msg?.teamSize),
+      timeLimit: clampTimeLimit(msg?.timeLimit),
     };
     rooms.set(code, r);
     r.players.set(socket.id, {
@@ -181,7 +190,13 @@ io.on('connection', (socket) => {
     });
     io.to(c).emit('mp:players', playersPayload(r));
     // late join into a running operation drops straight into the fight
-    if (r.started) socket.emit('mp:started');
+    if (r.started) {
+      socket.emit('mp:started');
+      io.to(c).emit('mp:feed', {
+        text: `${cleanName(msg?.name, 'Operator')} joined the match`,
+        head: false,
+      });
+    }
   });
 
   // lobby: pick a side — free choice, uneven teams are allowed
@@ -235,6 +250,28 @@ io.on('connection', (socket) => {
     if (!me?.host || r.started) return;
     r.bots = !!msg?.bots;
     io.to(r.code).emit('mp:bots', { bots: r.bots });
+  });
+
+  // host sets the match time limit from the lobby (seconds)
+  socket.on('mp:time', (msg?: { timeLimit?: number }) => {
+    const r = inRoom();
+    if (!r) return;
+    const me = r.players.get(socket.id);
+    if (!me?.host || r.started) return;
+    r.timeLimit = clampTimeLimit(msg?.timeLimit);
+    io.to(r.code).emit('mp:players', playersPayload(r));
+  });
+
+  // host sends everyone back to the lobby after a match ends
+  socket.on('mp:end', () => {
+    const r = inRoom();
+    if (!r) return;
+    const me = r.players.get(socket.id);
+    if (!me?.host || !r.started) return;
+    r.started = false;
+    r.players.forEach((p) => (p.ready = false));
+    io.to(r.code).emit('mp:ended', {});
+    io.to(r.code).emit('mp:players', playersPayload(r));
   });
 
   socket.on('mp:leave', () => leaveRoom());

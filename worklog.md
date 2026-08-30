@@ -114,3 +114,25 @@ Stage Summary:
 - Survivability paced: 1 HP/sec regen makes medkits and ammo drops matter.
 - Fixed the main-menu overlap (BEST SCORE / buttons) with a stacked action bar.
 - Artifacts: src/game/{world,weapon,entities,engine,net}.ts, src/components/game/GameShell.tsx, mini-services/game-server/index.ts.
+
+---
+Task ID: 6
+Agent: main (Z.ai Code)
+Task: TAB team scoreboard, join-after-start room codes, match time limit with header score-vs-score (total kills), VICTORY/DEFEAT by score, horizontal (non-scrolling) main menu
+
+Work Log:
+- Fixed a latent GameShell syntax bug (`}, e]);` in handleTeamSwitch deps) — now `[me?.team]`.
+- entities.ts: Enemy.statKey (stable scoreboard identity across respawns), NetPlayerState.deaths, RemotePlayer.deaths.
+- net.ts: ScoreRow + NetScoreMsg types {red, blue, t, end, winner, board}; NetClient.onLobby carries timeLimit; create() sends timeLimit; setTimeLimit (mp:time), sendEnd (mp:end), public onEnded callback fired with engine.onEnded on mp:ended.
+- mini-services/game-server: rooms gain timeLimit (clamp 60-3600s, default 600) in create/join payloads; mp:time host-only pre-start; mp:end host-only → started=false + all ready flags reset + mp:ended + mp:players broadcast; late join (mp:join into started room) now also broadcasts a "{name} joined the match" feed. Capacity check unchanged (MATCH FULL at teamSize*2) — codes stay joinable after start unless full.
+- engine.ts: GamePhase 'ended' + MatchResult + EngineEvents.onMatchEnd; match clock (timeLimit/timeLeft, host-authoritative, mirrored on clients via e:score every 2s + on every kill); finishMatch() crowns winner by total team kills and broadcasts end+board; endMatch() freezes (exit lock, phase 'ended'); returnToLobby() clears the battlefield but keeps the squad; resetRun resets scores/clock/botStats on restart (PLAY AGAIN); TAB keydown/keyup drives scoreboardOpen; botStats map + per-side name pools (VIPER/HAVOC/... vs GHOST/REAPER/...) tracked through kills AND deaths (incl. bot-vs-bot credit); buildBoard() merges me + remote players (kills/deaths from player states) + bots (alive lookup by statKey); sendNetState adds deaths; late join frees a bot slot on the host (freeBotSlot) so a human takes a bot's place; debugSetTime/debugForceEnd QA hooks; HUD gains matchTime, scoreboardOpen, board; loop renders-only during 'ended'.
+- GameShell.tsx: main menu rebuilt as a WIDE HORIZONTAL two-column card (980px; left = branding/description/best-score/2x2 buttons, right = FIELD MANUAL controls + MATCH RULES) — fits 720px viewport with zero page scroll (card 506px tall, verified); header score strip upgraded to RED n | TIME LEFT m:ss | BLUE n (kills = team score, timer pulses red under 30s); hold-TAB Scoreboard overlay (Squad code, time, 1:0 scores, RED/BLUE columns sorted by kills, ★host, (YOU), [BOT], K.I.A. dimming); MATCH RESULT overlay (VICTORY/DEFEAT/MATCH DRAW + final score strip + full board + host PLAY AGAIN / BACK TO LOBBY + client waiting state / LEAVE MATCH); MP create card gains MATCH LENGTH 5/10/15 selector; lobby shows "N MIN MATCH" + host match-length buttons; join card copy documents join-after-start; MP/lobby/loadout/settings panels get max-h + overflow guards.
+- Ops fix: the game-server mini service kept dying when spawned detached — restart strategy documented; it must run via `bun run dev` in mini-services/game-server (currently alive, port 3003, gateway XTransformPort verified).
+- Browser-verified end-to-end (2 agent-browser sessions via gateway :81): horizontal menu fits 1280x720 with no scrolling; create 2v2/5 MIN → lobby (code P63W6, 5 MIN MATCH, host controls, ready gate); start → header RED 0|05:00|0 BLUE; pinned-bot kill → RED 1 + kill feed + bot K.I.A.; hold-TAB board (Alpha 1K/0D, VIPER BOT, GHOST K.I.A. 0/1, 04:47, 1:0); Bravo late-joined mid-match by code → deployed straight in (client mode, synced scores 1-0, timer 277s, Alpha mirror, enemy snapshots); debugSetTime(2) → time-limit whistle → VICTORY (RED TAKES THE SECTOR, final 1:0, full board) on BOTH sessions (Bravo via e:score end broadcast); PLAY AGAIN → both sides playing again at 0-0/300s; BACK TO LOBBY → both in lobby with ready flags reset by the server; solo deploy regression clean (no header/timer, 6 hostiles, HUD intact); lint + tsc clean, no runtime errors.
+
+Stage Summary:
+- TAB now shows a COD-style team scoreboard (kills/deaths per operator + bot, K.I.A. markers, team totals).
+- Room codes are joinable before AND during a match (capacity-gated); late joiners drop straight into the fight and the host swaps a bot out for them.
+- Team matches have a host-set time limit (5/10/15 min) shown in the header next to RED-vs-BLUE total-kill scores; at 0:00 the higher score wins (VICTORY/DEFEAT/DRAW screen with final scoreboard), then PLAY AGAIN or BACK TO LOBBY for everyone.
+- Main menu is a wide horizontal card that fits the viewport without scrolling.
+- Artifacts: src/game/{engine,net,entities}.ts, src/components/game/GameShell.tsx, mini-services/game-server/index.ts.
