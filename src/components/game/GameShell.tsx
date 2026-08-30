@@ -1040,6 +1040,8 @@ export default function GameShell() {
   const [best, setBest] = useState(0);
   const [muted, setMuted] = useState(false);
   const [isTouchDevice, setIsTouchDevice] = useState(false);
+  /** True inside the packaged Electron desktop app (preload injects the flag). */
+  const [isDesktopApp, setIsDesktopApp] = useState(false);
   const [portrait, setPortrait] = useState(false);
   const [matchEnd, setMatchEnd] = useState<MatchResult | null>(null);
 
@@ -1198,6 +1200,8 @@ export default function GameShell() {
       (window.matchMedia('(pointer: coarse)').matches ||
         /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent));
     setIsTouchDevice(coarse);
+    // Electron preload injects __DESKTOP__ before any page script runs
+    setIsDesktopApp(typeof window !== 'undefined' && '__DESKTOP__' in window);
     if (coarse) {
       gameRef.current?.enableTouchMode();
       try {
@@ -1925,6 +1929,15 @@ export default function GameShell() {
                     DEPLOY SOLO
                   </Button>
                 </div>
+                {!isDesktopApp && (
+                  <a
+                    href="/downloads/OperationSandstorm-win64.zip"
+                    download
+                    className="mt-3 flex items-center justify-center gap-2 rounded-md border border-white/15 bg-white/[0.03] px-4 py-2.5 text-[11px] font-bold tracking-[0.18em] text-white/70 transition-colors hover:border-amber-400/50 hover:bg-amber-400/10 hover:text-amber-200"
+                  >
+                    ⤓ DOWNLOAD DESKTOP APP — WINDOWS .EXE (OFFLINE PLAY)
+                  </a>
+                )}
                 <div className="mt-2.5 text-center text-[10px] tracking-[0.25em] text-white/35">
                   {isTouchDevice
                     ? 'TOUCH PAD ENABLES FIRE · ADS · JUMP · CROUCH · SPRINT · SLOTS · DRAG RIGHT SIDE TO LOOK'

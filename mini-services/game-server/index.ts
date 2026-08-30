@@ -13,7 +13,10 @@
  */
 import { Server } from 'socket.io';
 
-const PORT = 3003;
+// Web deploy: fixed 3003 behind the Caddy gateway (XTransformPort=3003).
+// Desktop (Electron) build: overridden via GAME_SERVER_PORT so the packaged
+// app never collides with common dev ports.
+const PORT = Number(process.env.GAME_SERVER_PORT ?? 3003);
 
 type Side = 'red' | 'blue';
 

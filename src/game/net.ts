@@ -161,7 +161,14 @@ export class NetClient {
   private pendingJoin: ((ack: JoinAck) => void) | null = null;
 
   constructor() {
-    this.socket = io('/?XTransformPort=3003', {
+    // Desktop (Electron) build: the preload script exposes the bundled local
+    // relay at http://127.0.0.1:<port>; the web build falls back to the
+    // Caddy gateway route below.
+    const desktopBase =
+      typeof window !== 'undefined'
+        ? (window as unknown as { __MP_BASE__?: string }).__MP_BASE__
+        : undefined;
+    this.socket = io(desktopBase || '/?XTransformPort=3003', {
       // polling first (most proxy-friendly), then upgrade to websocket
       transports: ['polling', 'websocket'],
       upgrade: true,

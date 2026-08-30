@@ -219,3 +219,22 @@ Work Log:
 
 Stage Summary:
 - Desktop walking (and sprinting) fully restored; root cause was stick-magnitude zeroing target velocity when no touch stick present. One-line magnitude fallback fix in updatePlayer; no API or persistence changes.
+
+---
+Task ID: 12
+Agent: main (Z.ai Code)
+Task: Package the game as a Windows desktop app (.exe) with an in-menu download
+
+Work Log:
+- desktop/main.js (Electron main): boots BOTH production servers in-process (Electron main IS Node) — bundled game-server.cjs relay on 127.0.0.1:31313 + Next.js standalone on 127.0.0.1:32123, polls HEAD until ready, then opens the game window. Menu.setApplicationMenu(null) removes stock Ctrl+W/Ctrl+Q accelerators (game keeps its own ESC pause/fullscreen); single-instance lock; external navigation + popups blocked; error dialog fallback.
+- desktop/preload.js: contextBridge exposes __DESKTOP__=true and __MP_BASE__=http://127.0.0.1:31313 to the page.
+- net.ts: NetClient now prefers window.__MP_BASE__ when present (desktop), falls back to '/?XTransformPort=3003' (web) — web MP untouched.
+- mini-services/game-server/index.ts: PORT now reads GAME_SERVER_PORT env (default 3003) so the packaged copy uses 31313.
+- GameShell: new menu row "⤓ DOWNLOAD DESKTOP APP — WINDOWS .EXE (OFFLINE PLAY)" linking /downloads/OperationSandstorm-win64.zip (hidden inside the desktop app via isDesktopApp state set from __DESKTOP__).
+- desktop/build-desktop.sh pipeline (dev server NEVER touched — everything in /tmp/sandstorm-desktop): rsync copy → physical node_modules copy (Turbopack rejects out-of-root symlinks — first run learned this the hard way) → bun run build in the copy (standalone assembly via project script) → esbuild game-server → TS→CJS bundle (679KB) → fetch prebuilt electron-win32-x64 (reuses @electron/get cache; v44.0.0 resolved from npm registry) → python3 -m zipfile extract → rename electron.exe→OperationSandstorm.exe → swap resources/default_app.asar for resources/app/ (standalone + main.js + preload.js + game-server.cjs + README-WIN.txt) → resedit (pure JS, no Wine) injects custom icon + version metadata → zip -9 → public/downloads.
+- electron-packager was abandoned (demands Wine on Linux for default win32metadata); manual assembly + resedit@1 achieves the same. resedit API notes for future: Resource.VersionInfo.createEmpty/setFileVersion/setStringValues/outputToResourceEntries(res.entries), Data.IconFile.from (NOT fromBinary), Resource.IconGroupEntry.replaceIconsForResource(res.entries, 1, 1033, icons), exe.generate() (NOT generateBinary).
+- Icon: AI-generated 1024 military skull emblem (amber/black) → sharp resize 256 → desktop/png-to-ico.js wraps PNG into valid ICO (no ImageMagick needed).
+- E2E on the PACKAGED build (exact code the exe runs): node server.js → HTTP 200; node game-server.cjs → relay :31313; agent-browser deployed solo (phase=playing, 6 hostiles), KeyW walked 3.43u (Task 11 fix confirmed inside the package); socket.io create+join test — host room FRSPK ok, 2nd client joined, auto-teamed HostGuy:red / JoinGuy:blue. Zip 173MB served at /downloads/OperationSandstorm-win64.zip (HTTP 200, download attr verified). Menu renders the new row (screenshot menu-exe-link.png). Lint clean.
+
+Stage Summary:
+- Real Windows desktop app produced: portable OperationSandstorm-win32-x64 (244MB unpacked / 173MB zip) with custom icon + metadata, zero-install (delete folder = uninstall), solo 100% offline, bundled MP relay, saved progress via Electron storage. Downloadable from the game's own main menu; rebuildable anytime via `bash desktop/build-desktop.sh`.
