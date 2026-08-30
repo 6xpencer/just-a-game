@@ -45,6 +45,12 @@ export interface NetHitReport {
   sx?: number;
   sy?: number;
   sz?: number;
+  /** Weapon effect to apply host-side ('burn' | 'explosive'). */
+  fx?: string;
+  /** Impact point for host-side splash damage. */
+  ix?: number;
+  iy?: number;
+  iz?: number;
 }
 
 export interface NetPkDmgMsg {
@@ -269,8 +275,17 @@ export class NetClient {
     this.socket.emit('pk:gone', { pid });
   }
 
-  sendHit(i: number, d: number, h: boolean, boss: boolean) {
-    this.socket.emit('p:hit', { i, d, h, boss });
+  sendHit(
+    i: number,
+    d: number,
+    h: boolean,
+    boss: boolean,
+    fx?: string,
+    ix?: number,
+    iy?: number,
+    iz?: number
+  ) {
+    this.socket.emit('p:hit', { i, d, h, boss, fx, ix, iy, iz });
   }
 
   /** PvP: report a hit on another PLAYER (host validates & applies). */

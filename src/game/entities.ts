@@ -62,19 +62,19 @@ interface KindStats {
 
 export const KIND_STATS: Record<EnemyKind, KindStats> = {
   grunt: {
-    hp: 100, speed: 3.5, aggroRange: 34, engageRange: 27, preferred: 13,
+    hp: 100, speed: 3.5, aggroRange: 34, engageRange: 170, preferred: 13,
     burst: 3, burstGap: 0.13, cooldown: 1.6, dmg: 9, acc: 0.34, aimTime: 0.55,
-    scale: 1, moveWhileFire: true, score: 100, ammoDrop: 0.14, healthDrop: 0.07,
+    scale: 1, moveWhileFire: true, score: 100, ammoDrop: 0.42, healthDrop: 0.24,
   },
   heavy: {
-    hp: 250, speed: 2.3, aggroRange: 30, engageRange: 24, preferred: 10,
+    hp: 250, speed: 2.3, aggroRange: 30, engageRange: 130, preferred: 10,
     burst: 6, burstGap: 0.09, cooldown: 2.1, dmg: 8, acc: 0.3, aimTime: 0.7,
-    scale: 1.16, moveWhileFire: false, score: 200, ammoDrop: 0.3, healthDrop: 0.12,
+    scale: 1.16, moveWhileFire: false, score: 200, ammoDrop: 0.55, healthDrop: 0.3,
   },
   sniper: {
-    hp: 110, speed: 2.7, aggroRange: 58, engageRange: 50, preferred: 33,
+    hp: 110, speed: 2.7, aggroRange: 58, engageRange: 240, preferred: 33,
     burst: 1, burstGap: 0, cooldown: 2.6, dmg: 23, acc: 0.62, aimTime: 1.0,
-    scale: 1.02, moveWhileFire: false, score: 175, ammoDrop: 0.22, healthDrop: 0.1,
+    scale: 1.02, moveWhileFire: false, score: 175, ammoDrop: 0.48, healthDrop: 0.26,
   },
 };
 
@@ -110,6 +110,7 @@ export class Enemy {
   protected walkPhase = Math.random() * 6;
   protected alerted = false;
   pinned = false; // QA: immobile target
+  protected losProbeT = Math.random() * 0.5; // staggered long-range sight checks
 
   // multiplayer / multi-target
   netId = 0;
@@ -367,6 +368,14 @@ export class Enemy {
     if (this.tgt && toPlayer && !this.alerted && dist < this.stats.aggroRange) {
       this.alerted = true;
     }
+    // long-range sight: if they can SEE a combatant they open fire no matter
+    // the distance (staggered LOS probe to keep it cheap)
+    if (this.tgt && toPlayer && !this.alerted && this.losProbeT <= 0 && dist < 230) {
+      this.losProbeT = 0.4 + Math.random() * 0.35;
+      const eye = new THREE.Vector3(this.pos.x, this.pos.y + 1.5, this.pos.z);
+      if (ctx.world.hasLOS(eye, this.tgt.pos)) this.alerted = true;
+    }
+    this.losProbeT -= dt;
     this.state = this.alerted && this.tgt && toPlayer ? 'combat' : 'wander';
 
     if (this.state === 'wander') {
@@ -502,9 +511,11 @@ export class Enemy {
     const ang = Math.atan2(ctx.playerPos.x - this.pos.x, ctx.playerPos.z - this.pos.z);
     ctx.firePing((ang * 180) / Math.PI, this.kind === 'heavy');
 
-    // slightly less accurate while firing on the move
-    const acc = this.stats.acc * (moving ? 0.65 : 1);
-    const hitRoll = Math.random() < acc * (dist > 30 ? 0.6 : 1);
+    // slightly less accurate while firing on the move; distance degrades it further
+    const acc = this.stats.acc
+      * (moving ? 0.65 : 1)
+      * (dist > 80 ? 0.4 : dist > 30 ? 0.6 : 1);
+    const hitRoll = Math.random() < acc;
     const target = (tgt ? tgt.pos : ctx.playerPos).clone();
     if (hitRoll) {
       target.x += (Math.random() - 0.5) * 0.2;
@@ -649,11 +660,11 @@ interface BossProfile {
 
 const BOSS_PROFILES: Record<BossKind, BossProfile> = {
   JUGGERNAUT: {
-    hp: 620, speed: 1.8, engage: 32, preferred: 11, burst: 10, burstGap: 0.085,
+    hp: 620, speed: 1.8, engage: 140, preferred: 11, burst: 10, burstGap: 0.085,
     cooldown: 2.4, dmg: 6, acc: 0.24, aimTime: 0.8, scale: 1.55, score: 1500,
   },
   WARLORD: {
-    hp: 440, speed: 2.9, engage: 44, preferred: 20, burst: 2, burstGap: 0.3,
+    hp: 440, speed: 2.9, engage: 190, preferred: 20, burst: 2, burstGap: 0.3,
     cooldown: 1.8, dmg: 16, acc: 0.5, aimTime: 0.6, scale: 1.3, score: 1500,
   },
 };
@@ -1171,6 +1182,7 @@ export class ImpactFX {
   private dustTex = radialSpriteTexture('rgba(190,165,120,0.85)');
   private bloodTex = radialSpriteTexture('rgba(150,20,15,0.9)');
   private sparkTex = radialSpriteTexture('rgba(255,230,170,1)');
+  private fireTex = radialSpriteTexture('rgba(255,130,30,0.95)');
 
   constructor(scene: THREE.Scene, count = 40) {
     for (let i = 0; i < count; i++) {
@@ -1211,6 +1223,34 @@ export class ImpactFX {
 
   blood(pos: THREE.Vector3) {
     this.emit(pos, this.bloodTex, 0.26, 0.35, 1.8, 0.85);
+  }
+
+  /** Burning target — small flame puff. */
+  fire(pos: THREE.Vector3) {
+    this.emit(
+      pos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.4 + Math.random() * 0.8, (Math.random() - 0.5) * 0.5)),
+      this.fireTex,
+      0.42,
+      0.45,
+      1.6,
+      0.9
+    );
+  }
+
+  /** Grenade detonation — fireball + dust ring. */
+  blast(pos: THREE.Vector3) {
+    this.emit(pos, this.fireTex, 1.6, 0.4, 2.4, 1);
+    this.emit(pos.clone().setY(pos.y + 0.6), this.sparkTex, 0.9, 0.22, 2.6, 1);
+    for (let i = 0; i < 3; i++) {
+      this.emit(
+        pos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 1.6, Math.random() * 0.7, (Math.random() - 0.5) * 1.6)),
+        this.dustTex,
+        0.7,
+        0.7,
+        2.6,
+        0.7
+      );
+    }
   }
 
   bossDust(pos: THREE.Vector3) {

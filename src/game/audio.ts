@@ -138,18 +138,61 @@ export class SoundEngine {
 
   // ---------------------------------------------------------------- gameplay
 
-  /** Player M4 shot — layered crack + body thump + tail. */
-  gunshot() {
+  /** Player gunshot — layered crack + body thump + tail, per weapon class. */
+  gunshot(kind: 'rifle' | 'shotgun' | 'sniper' | 'pistol' = 'rifle') {
     if (!this.ctx) return;
-    // sharp crack
+    if (kind === 'shotgun') {
+      // big boom — wide low body + loose high crack
+      this.noise({ dur: 0.16, gain: 1.0, freq: 4200, freqEnd: 420, filter: 'lowpass' });
+      this.noise({ dur: 0.06, gain: 0.6, freq: 1700, filter: 'highpass', q: 0.4 });
+      this.tone({ dur: 0.2, gain: 0.85, freq: 110, freqEnd: 38, type: 'triangle' });
+      this.noise({ t: 0.08, dur: 0.42, gain: 0.14, freq: 800, freqEnd: 160 });
+      return;
+    }
+    if (kind === 'sniper') {
+      // sharp, loud, long crack
+      this.noise({ dur: 0.13, gain: 1.05, freq: 7800, freqEnd: 800, filter: 'lowpass' });
+      this.noise({ dur: 0.05, gain: 0.7, freq: 3000, filter: 'highpass', q: 0.5 });
+      this.tone({ dur: 0.17, gain: 0.75, freq: 165, freqEnd: 46, type: 'triangle' });
+      this.noise({ t: 0.09, dur: 0.6, gain: 0.12, freq: 1400, freqEnd: 240 });
+      return;
+    }
+    if (kind === 'pistol') {
+      // snappy short report
+      this.noise({ dur: 0.06, gain: 0.8, freq: 5200, freqEnd: 1100, filter: 'lowpass' });
+      this.noise({ dur: 0.035, gain: 0.5, freq: 2600, filter: 'highpass', q: 0.6 });
+      this.tone({ dur: 0.08, gain: 0.5, freq: 200, freqEnd: 70, type: 'triangle' });
+      this.noise({ t: 0.05, dur: 0.16, gain: 0.07, freq: 1500, freqEnd: 400 });
+      return;
+    }
+    // rifle (default)
     this.noise({ dur: 0.09, gain: 0.9, freq: 6500, freqEnd: 900, filter: 'lowpass' });
     this.noise({ dur: 0.05, gain: 0.65, freq: 2400, filter: 'highpass', q: 0.5 });
-    // body thump
     this.tone({ dur: 0.12, gain: 0.7, freq: 150, freqEnd: 55, type: 'triangle' });
-    // mechanical action
     this.noise({ t: 0.055, dur: 0.05, gain: 0.18, freq: 3000, filter: 'bandpass', q: 2 });
-    // short environment tail
     this.noise({ t: 0.07, dur: 0.28, gain: 0.1, freq: 1200, freqEnd: 300 });
+  }
+
+  /** Knife swing whoosh. */
+  meleeSwing() {
+    if (!this.ctx) return;
+    this.noise({ dur: 0.16, gain: 0.3, freq: 2400, freqEnd: 500, filter: 'bandpass', q: 1.4, attack: 0.02 });
+  }
+
+  /** Blade impact — meaty thud. */
+  knifeHit() {
+    if (!this.ctx) return;
+    this.noise({ dur: 0.09, gain: 0.5, freq: 900, freqEnd: 180 });
+    this.tone({ dur: 0.1, gain: 0.35, freq: 130, freqEnd: 55, type: 'triangle' });
+  }
+
+  /** Explosive detonation (grenade launcher). */
+  explosion(dist = 0) {
+    if (!this.ctx) return;
+    const att = Math.min(1, 30 / Math.max(4, dist));
+    this.noise({ dur: 0.5, gain: 0.9 * att, freq: 2400, freqEnd: 90, attack: 0.004 });
+    this.tone({ dur: 0.45, gain: 0.7 * att, freq: 95, freqEnd: 30, type: 'sawtooth' });
+    this.noise({ t: 0.1, dur: 0.8, gain: 0.2 * att, freq: 700, freqEnd: 120 });
   }
 
   /** Enemy gunfire heard from `dist` meters. */

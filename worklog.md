@@ -66,3 +66,25 @@ Stage Summary:
 - New settings menu (menu + pause) with full graphics options (quality presets, shadows, render distance, FOV, FPS counter), audio, sensitivity, invert Y — all persisted and applied instantly.
 - Name floats above every remote player (green friendly / red hostile).
 - Artifacts modified: src/game/{engine,net,world,audio,entities}.ts, src/components/game/GameShell.tsx, mini-services/game-server/index.ts.
+
+---
+Task ID: 4
+Agent: main (Z.ai Code)
+Task: ADS sight fix + full loadout/weapon system (8 primaries + pistol + knife, slots 1/2/3), death => 5s loadout window, bots fire at any distance with LOS, guaranteed-ish random ammo/health drops
+
+Work Log:
+- Fixed the ADS black-block sight in src/game/weapon.ts: red-dot tube is now an OPEN-ENDED cylinder (see-through), glass tint dropped to 0.13 opacity with depthWrite off, emissive red dot kept (depthTest false); ADS pose derived from per-model sight height so the reticle lands exactly on screen center.
+- Added HUD AdsReticle (red dot + ring + ticks, fades in from adsT 0.3) and full ScopeOverlay for scoped weapons (circular black mask, crosshair lines, mil dots, red chevron) in GameShell.tsx; viewmodel hides at adsT > 0.82 when scoped; world-camera ADS zoom now driven by spec.zoom (M24 = 58 => ~4.6x).
+- Built the multi-weapon system (weapon.ts rewritten): WeaponSpec catalog (8 primaries: M4A1 34dmg auto, AK-47 48dmg, MP5 25dmg 920rpm, SCAR-H 74dmg semi PIERCE x2, M24 130dmg bolt scope, AA-12 8x13 pellets, VX-9 DRAGON 30dmg + burn 9/s x3s, GL-6 35dmg + 55 AoE splash r3.4) + M1911 sidearm + combat knife (160 dmg melee); per-slot ammo/reserve state, switchTo/cycleSlot with holster-raise animation, semi/bolt trigger latching, pellet cones, per-spec model builders (rifle variants w/ barrel/drum/scope options, pistol, knife), per-class gunshot sounds (rifle/shotgun/sniper/pistol) + meleeSwing/knifeHit/explosion sounds in audio.ts.
+- Engine: loadout API (setPrimary/equipPrimary/equipLoadout, persisted sandstorm_loadout), Digit1/2/3 + mouse-wheel switching, traceShot rework (pellet loop, pierce follow-on rays with 30% falloff, PvP hits use spec damage), igniteEnemy + tickBurns (0.4s fire ticks, host-authoritative, burn/explosive fx travel inside p:hit reports for clients), explodeAt AoE, onMeleeSwing (2.5m 60-degree cone), spec-driven movement multiplier and FOV zoom, killsSinceDrop guarantee (force drop after 5 dry kills), totalGunAmmo pity fix.
+- Bots now engage at ANY distance when they can see a target: KIND_STATS engageRange 27/24/50 -> 170/130/240 (bosses 140/190), staggered LOS-probe aggro (~0.4s per enemy, dist < 230) on top of proximity aggro, far-range accuracy falloff (0.6x >30m, 0.4x >80m) fixed a double-falloff bug.
+- Drops raised (grunt 0.42/0.24, heavy 0.55/0.30, sniper 0.48/0.26 ammo/health) + hard guarantee: 5 kills without a drop spawns one (70% ammo / 30% health).
+- Death flow: solo deaths now auto-redeploy after a 5-second window (soloRespawn = fresh run, variant unlocks kept); MP redeploy extended 4s -> 5s; death screens (solo + MP) gained the compact loadout quick-swap (applies on redeploy) and REDEPLOY NOW.
+- GameShell: LOADOUT gun-rack screen (8 weapon cards with damage/rpm/mag/range bars, fire-mode + effect badges, descriptions), DEPLOY SOLO now routes through it, ARM UP & DEPLOY button, menu LOADOUT button, controls grid + HUD updated (weapon name/mode/caliber, slot chips 1/2/3, melee ammo display, swap hints).
+- Browser-verified end-to-end: menu -> loadout (all 8 cards render) -> deploy; ADS shows see-through sight + red dot + HUD reticle (no more black block); fire works (LMB full-auto, ammo drains); slots 1/2/3 swap M4A1/M1911/KNIFE with correct chips + viewmodels; sniper scope overlay verified at adsT=1 (mask + crosshair + chevron, camFov 17); sniper headshot kill (score 150); VX-9 burn ticks enemy 36 -> 15 hp; GL-6 splash kill (+150) + 47 splash on neighbor; knife slash one-shot kill at 1.4m; death screen shows stats + CHANGE LOADOUT - 5s + compact picker; swapping to AA-12 during the window respawned the player with the AA-12; enemies alerted/firing at 57-76m via LOS; tsc + eslint clean, no console errors.
+
+Stage Summary:
+- ADS no longer blocks the view: open sight tube + always-visible reticle (HUD) and a real sniper scope for the M24.
+- Loadout system: 8 primaries + sidearm + knife on slots 1/2/3 with distinct damage, fire modes and effects (burn/explosive/pierce), selectable pre-deploy and swappable during the 5s post-death window.
+- All bots fire at any range once they have line of sight; enemies drop ammo OR health more reliably (plus 5-kill guarantee).
+- Artifacts modified: src/game/{weapon,engine,entities,audio,net}.ts, src/components/game/GameShell.tsx.

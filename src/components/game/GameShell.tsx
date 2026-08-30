@@ -19,6 +19,7 @@ import {
   type QualityPreset,
   type RadarDot,
 } from '@/game/engine';
+import { WEAPON_SPECS, type WeaponSpec } from '@/game/weapon';
 import { NetClient, type LobbyPlayer } from '@/game/net';
 
 interface FeedItem {
@@ -253,6 +254,170 @@ function Hitmarker({ marker }: { marker: { id: number; head: boolean; kill: bool
   );
 }
 
+// ------------------------------------------------------------- ADS reticle
+
+/** Clean red-dot reticle drawn over the world while aiming (the 3D sight
+ *  tube is see-through — this guarantees a visible aiming point). */
+function AdsReticle({ hud }: { hud: HudSnapshot }) {
+  if (hud.scoped || hud.adsT <= 0.3 || hud.melee) return null;
+  const opacity = Math.min(1, (hud.adsT - 0.3) / 0.35);
+  return (
+    <div
+      className="pointer-events-none absolute left-1/2 top-1/2 h-20 w-20 -translate-x-1/2 -translate-y-1/2"
+      style={{ opacity }}
+    >
+      <div className="absolute inset-0 rounded-full border border-red-400/30" />
+      <div className="absolute left-1/2 top-1/2 h-[3px] w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-red-500 shadow-[0_0_7px_rgba(255,60,40,0.95)]" />
+      <div className="absolute left-0 top-1/2 h-px w-3 -translate-y-1/2 bg-red-400/60" />
+      <div className="absolute right-0 top-1/2 h-px w-3 -translate-y-1/2 bg-red-400/60" />
+      <div className="absolute left-1/2 top-0 h-3 w-px -translate-x-1/2 bg-red-400/60" />
+      <div className="absolute bottom-0 left-1/2 h-3 w-px -translate-x-1/2 bg-red-400/60" />
+    </div>
+  );
+}
+
+/** Full-screen sniper scope: circular mask + crosshair + mil dots. */
+function ScopeOverlay({ hud }: { hud: HudSnapshot }) {
+  if (!hud.scoped) return null;
+  const opacity = Math.min(1, (hud.adsT - 0.6) / 0.25);
+  return (
+    <div className="pointer-events-none absolute inset-0" style={{ opacity }}>
+      <div
+        className="absolute inset-0"
+        style={{
+          background:
+            'radial-gradient(circle at 50% 50%, rgba(0,0,0,0) 0px, rgba(0,0,0,0) 36vh, rgba(2,3,2,0.98) 37vh)',
+        }}
+      />
+      {/* ring edge */}
+      <div
+        className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-black/90"
+        style={{ width: '74vh', height: '74vh' }}
+      />
+      {/* crosshair */}
+      <div className="absolute left-0 top-1/2 h-px w-full bg-black/70" />
+      <div className="absolute left-1/2 top-0 h-full w-px bg-black/70" />
+      {/* mil dots */}
+      {[-120, -80, -40, 40, 80, 120].map((o) => (
+        <div key={`v${o}`} className="absolute left-1/2 top-1/2 h-[3px] w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-black/80" style={{ transform: `translate(-50%, calc(-50% + ${o}px))` }} />
+      ))}
+      {[-120, -80, -40, 40, 80, 120].map((o) => (
+        <div key={`h${o}`} className="absolute left-1/2 top-1/2 h-[3px] w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-black/80" style={{ transform: `translate(calc(-50% + ${o}px), -50%)` }} />
+      ))}
+      {/* center chevron */}
+      <div className="absolute left-1/2 top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rotate-45 border-t-2 border-r-2 border-red-600/90" />
+    </div>
+  );
+}
+
+// --------------------------------------------------------------- loadout UI
+
+function StatBar({ label, value, max, unit }: { label: string; value: number; max: number; unit?: string }) {
+  const pct = Math.max(4, Math.min(100, (value / max) * 100));
+  return (
+    <div>
+      <div className="flex justify-between text-[9px] tracking-[0.2em] text-white/45">
+        <span>{label}</span>
+        <span className="text-white/75">
+          {value}
+          {unit ?? ''}
+        </span>
+      </div>
+      <div className="mt-0.5 h-1 w-full overflow-hidden rounded-sm bg-white/10">
+        <div className="h-full bg-amber-400/80" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function WeaponCard({
+  spec,
+  selected,
+  onPick,
+}: {
+  spec: WeaponSpec;
+  selected: boolean;
+  onPick: () => void;
+}) {
+  const effectColor =
+    spec.effect === 'burn'
+      ? 'text-orange-300 border-orange-400/40 bg-orange-950/40'
+      : spec.effect === 'explosive'
+        ? 'text-red-300 border-red-400/40 bg-red-950/40'
+        : spec.effect === 'pierce'
+          ? 'text-sky-300 border-sky-400/40 bg-sky-950/40'
+          : 'text-white/50 border-white/10 bg-white/[0.04]';
+  return (
+    <button
+      type="button"
+      onClick={onPick}
+      className={`cursor-pointer rounded-md border p-3 text-left transition-colors ${
+        selected
+          ? 'border-amber-400 bg-amber-400/10 shadow-[0_0_18px_rgba(251,191,36,0.15)]'
+          : 'border-white/10 bg-white/[0.03] hover:border-white/30 hover:bg-white/[0.06]'
+      }`}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <div className={`text-[13px] font-black tracking-wider ${selected ? 'text-amber-200' : 'text-white'}`}>
+            {spec.name}
+          </div>
+          <div className="text-[9px] tracking-[0.25em] text-white/40">{spec.cls}</div>
+        </div>
+        <span className={`rounded border px-1.5 py-0.5 text-[9px] font-bold tracking-widest ${effectColor}`}>
+          {spec.mode.toUpperCase()}
+        </span>
+      </div>
+      <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1">
+        <StatBar label="DAMAGE" value={spec.damage} max={130} />
+        <StatBar label="RPM" value={spec.rpm} max={950} />
+        <StatBar label="MAG" value={spec.magSize} max={100} />
+        <StatBar label="RANGE" value={Math.round(spec.zoom * 3)} max={180} />
+      </div>
+      <div className="mt-2 text-[10px] leading-snug text-white/55">{spec.effectDesc}</div>
+    </button>
+  );
+}
+
+function LoadoutPicker({
+  selectedId,
+  onPick,
+  compact,
+}: {
+  selectedId: string;
+  onPick: (id: string) => void;
+  compact?: boolean;
+}) {
+  if (compact) {
+    return (
+      <div className="grid grid-cols-4 gap-1.5">
+        {WEAPON_SPECS.map((w) => (
+          <button
+            key={w.id}
+            type="button"
+            onClick={() => onPick(w.id)}
+            className={`cursor-pointer rounded border px-1 py-1.5 text-[9px] font-bold tracking-wider transition-colors ${
+              selectedId === w.id
+                ? 'border-amber-400 bg-amber-400/15 text-amber-200'
+                : 'border-white/10 bg-black/40 text-white/55 hover:border-white/30 hover:text-white'
+            }`}
+            title={`${w.cls} — ${w.effectDesc}`}
+          >
+            {w.name.split(' ')[0]}
+          </button>
+        ))}
+      </div>
+    );
+  }
+  return (
+    <div className="grid gap-2.5 sm:grid-cols-2">
+      {WEAPON_SPECS.map((w) => (
+        <WeaponCard key={w.id} spec={w} selected={selectedId === w.id} onPick={() => onPick(w.id)} />
+      ))}
+    </div>
+  );
+}
+
 // ------------------------------------------------------------------- shell
 
 export default function GameShell() {
@@ -275,10 +440,13 @@ export default function GameShell() {
   const [settings, setSettings] = useState<GameSettings>(DEFAULT_SETTINGS);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  // loadout selection (persisted)
+  const [loadoutId, setLoadoutId] = useState('m4a1');
+
   // multiplayer lobby state
   const netRef = useRef<NetClient | null>(null);
   const isHostRef = useRef(false);
-  const [screen, setScreen] = useState<'menu' | 'mp' | 'lobby'>('menu');
+  const [screen, setScreen] = useState<'menu' | 'mp' | 'lobby' | 'loadout'>('menu');
   const [callsign, setCallsign] = useState(() => {
     try {
       const saved = localStorage.getItem('sandstorm_callsign');
@@ -380,12 +548,14 @@ export default function GameShell() {
   }, []);
 
   useEffect(() => {
-    // load persisted settings + callsign once on mount
+    // load persisted settings + callsign + loadout once on mount
     try {
       const raw = localStorage.getItem('sandstorm_settings_v1');
       if (raw) setSettings({ ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<GameSettings>) });
       const cs = localStorage.getItem('sandstorm_callsign');
       if (cs && cs.trim()) setCallsign(cs);
+      const lo = localStorage.getItem('sandstorm_loadout');
+      if (lo && WEAPON_SPECS.some((w) => w.id === lo)) setLoadoutId(lo);
     } catch {
       /* ignore */
     }
@@ -417,17 +587,34 @@ export default function GameShell() {
     setBots(b);
   }, []);
 
+  const pickLoadout = useCallback((id: string) => {
+    setLoadoutId(id);
+    try {
+      localStorage.setItem('sandstorm_loadout', id);
+    } catch {
+      /* ignore */
+    }
+    gameRef.current?.setPrimary(id);
+  }, []);
+
   const handleDeploy = useCallback(() => {
     setDeathStats(null);
-    gameRef.current?.startGame();
+    setScreen('loadout'); // every deploy starts at the gun rack
   }, []);
+
+  const handleArmUp = useCallback(() => {
+    setDeathStats(null);
+    gameRef.current?.setPrimary(loadoutId);
+    gameRef.current?.startGame();
+  }, [loadoutId]);
 
   const handleResume = useCallback(() => gameRef.current?.resume(), []);
   const handleRestart = useCallback(() => {
     setDeathStats(null);
+    gameRef.current?.setPrimary(loadoutId);
     gameRef.current?.restart();
     if (isHostRef.current) netRef.current?.requestRestart();
-  }, []);
+  }, [loadoutId]);
 
   const toggleMute = useCallback(() => {
     if (gameRef.current) setMuted(gameRef.current.toggleMute());
@@ -712,19 +899,42 @@ export default function GameShell() {
 
           {/* ammo bottom-right */}
           <div className="absolute bottom-4 right-5 text-right">
-            <div className="text-[11px] tracking-[0.3em] text-white/60">M4A1 · AUTO · 5.56</div>
-            <div className="flex items-end justify-end gap-2 leading-none">
-              <span
-                className={`text-5xl font-bold tabular-nums ${
-                  hud.ammo === 0 ? 'text-red-500' : hud.lowAmmo ? 'text-amber-300' : 'text-white'
-                }`}
-              >
-                {hud.ammo}
-              </span>
-              <span className="pb-1 text-2xl font-light text-white/50">|</span>
-              <span className={`pb-1 text-2xl tabular-nums ${hud.reserve === 0 ? 'text-red-400' : 'text-white/80'}`}>
-                {hud.reserve}
-              </span>
+            <div className="text-[11px] tracking-[0.3em] text-white/60">
+              {hud.weaponName} · {hud.weaponMode} · {hud.weaponCaliber}
+            </div>
+            {hud.melee ? (
+              <div className="flex items-end justify-end gap-2 leading-none">
+                <span className="text-4xl font-black tracking-widest text-white">KNIFE</span>
+              </div>
+            ) : (
+              <div className="flex items-end justify-end gap-2 leading-none">
+                <span
+                  className={`text-5xl font-bold tabular-nums ${
+                    hud.ammo === 0 ? 'text-red-500' : hud.lowAmmo ? 'text-amber-300' : 'text-white'
+                  }`}
+                >
+                  {hud.ammo}
+                </span>
+                <span className="pb-1 text-2xl font-light text-white/50">|</span>
+                <span className={`pb-1 text-2xl tabular-nums ${hud.reserve === 0 ? 'text-red-400' : 'text-white/80'}`}>
+                  {hud.reserve}
+                </span>
+              </div>
+            )}
+            {/* weapon slot chips */}
+            <div className="mt-1.5 flex justify-end gap-1">
+              {hud.slots.map((s) => (
+                <span
+                  key={s.key}
+                  className={`rounded-sm border px-1.5 py-0.5 text-[9px] font-bold tracking-widest ${
+                    s.active
+                      ? 'border-amber-300/80 bg-amber-400/15 text-amber-200'
+                      : 'border-white/10 bg-black/30 text-white/35'
+                  }`}
+                >
+                  {s.key} {s.name}
+                </span>
+              ))}
             </div>
             {hud.reloading ? (
               <div className="ml-auto mt-1 h-1 w-36 overflow-hidden rounded-sm bg-white/20">
@@ -732,13 +942,19 @@ export default function GameShell() {
               </div>
             ) : (
               <div className="mt-1 text-[10px] tracking-[0.2em] text-white/40">
-                {hud.ammo === 0 ? 'PRESS R TO RELOAD' : 'LMB FIRE · RMB AIM'}
+                {hud.melee
+                  ? 'LMB SLASH · 1 / 2 / 3 SWAP WEAPON'
+                  : hud.ammo === 0
+                    ? 'PRESS R TO RELOAD'
+                    : 'LMB FIRE · RMB AIM · 1/2/3 SWAP'}
               </div>
             )}
           </div>
 
-          {/* crosshair + hitmarker */}
+          {/* crosshair + ADS reticle + hitmarker */}
           <Crosshair hud={hud} />
+          <AdsReticle hud={hud} />
+          <ScopeOverlay hud={hud} />
           <Hitmarker marker={marker} />
 
           {/* damage vignette */}
@@ -810,6 +1026,8 @@ export default function GameShell() {
               <span className="text-white/50">FIRE (FULL-AUTO)</span><span className="font-bold text-amber-300">LEFT MOUSE</span>
               <span className="text-white/50">AIM DOWN SIGHTS</span><span className="font-bold text-amber-300">RIGHT MOUSE</span>
               <span className="text-white/50">RELOAD</span><span className="font-bold">R</span>
+              <span className="text-white/50">SWAP WEAPON</span><span className="font-bold">1 · 2 · 3 / WHEEL</span>
+              <span className="text-white/50">KNIFE (SLOT 3)</span><span className="font-bold">ONE-HIT GRUNTS</span>
               <span className="text-white/50">PAUSE / MUTE</span><span className="font-bold">ESC / M</span>
             </div>
 
@@ -824,6 +1042,13 @@ export default function GameShell() {
                   className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent px-5 text-sm font-bold tracking-[0.2em] text-white hover:bg-white/10"
                 >
                   SETTINGS
+                </Button>
+                <Button
+                  onClick={() => setScreen('loadout')}
+                  variant="outline"
+                  className="h-12 min-h-[44px] cursor-pointer border-amber-400/40 bg-transparent px-5 text-sm font-bold tracking-[0.2em] text-amber-300 hover:bg-amber-400/10"
+                >
+                  LOADOUT
                 </Button>
                 <Button
                   onClick={() => setScreen('mp')}
@@ -842,6 +1067,66 @@ export default function GameShell() {
             </div>
             <div className="mt-3 text-[10px] tracking-widest text-white/35">
               DESKTOP + MOUSE REQUIRED · CLICK DEPLOY TO LOCK CURSOR
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================ LOADOUT ============================ */}
+      {phase === 'menu' && screen === 'loadout' && (
+        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(70,50,20,0.9),rgba(8,7,5,0.97))]">
+          <div className="max-h-[94vh] w-[880px] max-w-[95vw] overflow-y-auto rounded-lg border border-amber-400/20 bg-black/65 p-7 text-white shadow-2xl backdrop-blur">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // GUN RACK</div>
+                <h1 className="mt-1 text-3xl font-black tracking-[0.12em] drop-shadow-lg">
+                  CHOOSE YOUR <span className="text-amber-300">LOADOUT</span>
+                </h1>
+                <p className="mt-1 text-[12px] text-white/60">
+                  Slot 1 = primary · Slot 2 = M1911 sidearm · Slot 3 = combat knife. Swap with 1 / 2 / 3.
+                </p>
+              </div>
+              <div className="rounded border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-right">
+                <div className="text-[9px] tracking-[0.3em] text-amber-300/70">SELECTED</div>
+                <div className="text-sm font-black tracking-wider text-amber-200">
+                  {WEAPON_SPECS.find((w) => w.id === loadoutId)?.name ?? 'M4A1 CARBINE'}
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-5">
+              <LoadoutPicker selectedId={loadoutId} onPick={pickLoadout} />
+            </div>
+
+            <div className="mt-4 grid gap-2 rounded-md border border-white/10 bg-white/[0.03] p-3 text-[11px] sm:grid-cols-3">
+              <div>
+                <span className="font-bold text-amber-200">2 · M1911 SIDEARM</span>
+                <div className="text-white/50">Semi-auto .45 — 40 dmg, fast swap</div>
+              </div>
+              <div>
+                <span className="font-bold text-amber-200">3 · COMBAT KNIFE</span>
+                <div className="text-white/50">160 dmg slash — one-shots grunts</div>
+              </div>
+              <div>
+                <span className="font-bold text-white/80">EFFECTS</span>
+                <div className="text-white/50">INCENDIARY burns · GL-6 splashes · SCAR-H pierces</div>
+              </div>
+            </div>
+
+            <div className="mt-5 flex gap-3">
+              <Button
+                variant="outline"
+                onClick={() => setScreen('menu')}
+                className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent font-bold tracking-[0.25em] text-white hover:bg-white/10"
+              >
+                BACK
+              </Button>
+              <Button
+                onClick={handleArmUp}
+                className="h-12 min-h-[44px] flex-1 cursor-pointer bg-amber-400 text-base font-bold tracking-[0.3em] text-black hover:bg-amber-300"
+              >
+                ARM UP &amp; DEPLOY SOLO
+              </Button>
             </div>
           </div>
         </div>
@@ -1134,14 +1419,18 @@ export default function GameShell() {
             <div className="mt-1 text-sm text-white/60">
               Eliminated by <span className="font-bold text-red-300">{hud.killedBy || 'OpFor'}</span>
             </div>
-            <div className="mt-6 flex items-center justify-center gap-3">
+            <div className="mt-5 flex items-center justify-center gap-3">
               <span className="inline-block h-2.5 w-2.5 animate-pulse rounded-full bg-red-400" />
               <span className="text-lg font-bold tracking-[0.3em] text-amber-300">
                 REDEPLOY IN {Math.max(1, Math.ceil(hud.respawnIn))}s
               </span>
             </div>
-            <div className="mt-4 text-[11px] tracking-[0.2em] text-white/45">
-              SCORE {hud.score.toLocaleString()} · KILLS {hud.kills} · THE OPERATION CONTINUES
+            <div className="mt-4 rounded-md border border-white/10 bg-white/[0.04] p-3">
+              <div className="mb-1.5 text-[10px] tracking-[0.3em] text-white/50">SWAP LOADOUT — SLOT 1 PRIMARY</div>
+              <LoadoutPicker compact selectedId={loadoutId} onPick={pickLoadout} />
+              <div className="mt-1.5 text-[9px] tracking-widest text-white/40">
+                APPLIES ON YOUR NEXT REDEPLOY · SCORE {hud.score.toLocaleString()} · KILLS {hud.kills}
+              </div>
             </div>
           </div>
         </div>
@@ -1155,25 +1444,41 @@ export default function GameShell() {
               YOU WERE KILLED
             </h2>
             <div className="mt-1 text-sm text-white/60">
-              Eliminated by <span className="font-bold text-red-300">{deathStats?.killedBy ?? 'OpFor'}</span>
+              Eliminated by <span className="font-bold text-red-300">{deathStats?.killedBy ?? hud?.killedBy ?? 'OpFor'}</span>
             </div>
 
-            <div className="mt-6 grid grid-cols-2 gap-3 text-left sm:grid-cols-4">
-              <div className="rounded border border-white/10 bg-white/[0.04] p-3">
-                <div className="text-xl font-bold">{deathStats?.score.toLocaleString() ?? '—'}</div>
-                <div className="text-[10px] tracking-[0.2em] text-white/50">SCORE</div>
+            {deathStats && (
+              <div className="mt-6 grid grid-cols-2 gap-3 text-left sm:grid-cols-4">
+                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+                  <div className="text-xl font-bold">{deathStats.score.toLocaleString()}</div>
+                  <div className="text-[10px] tracking-[0.2em] text-white/50">SCORE</div>
+                </div>
+                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+                  <div className="text-xl font-bold">{deathStats.kills}</div>
+                  <div className="text-[10px] tracking-[0.2em] text-white/50">KILLS</div>
+                </div>
+                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+                  <div className="text-xl font-bold">{fmtTime(deathStats.timeAlive)}</div>
+                  <div className="text-[10px] tracking-[0.2em] text-white/50">SURVIVED</div>
+                </div>
+                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+                  <div className="text-xl font-bold">{deathStats.bossKills}</div>
+                  <div className="text-[10px] tracking-[0.2em] text-white/50">BOSSES</div>
+                </div>
               </div>
-              <div className="rounded border border-white/10 bg-white/[0.04] p-3">
-                <div className="text-xl font-bold">{deathStats?.kills ?? '—'}</div>
-                <div className="text-[10px] tracking-[0.2em] text-white/50">KILLS</div>
-              </div>
-              <div className="rounded border border-white/10 bg-white/[0.04] p-3">
-                <div className="text-xl font-bold">{deathStats ? fmtTime(deathStats.timeAlive) : '—'}</div>
-                <div className="text-[10px] tracking-[0.2em] text-white/50">SURVIVED</div>
-              </div>
-              <div className="rounded border border-white/10 bg-white/[0.04] p-3">
-                <div className="text-xl font-bold">{deathStats?.bossKills ?? '—'}</div>
-                <div className="text-[10px] tracking-[0.2em] text-white/50">BOSSES</div>
+            )}
+
+            {/* 5-second loadout-change window */}
+            <div className="mt-5 flex items-center justify-center gap-3">
+              <span className="inline-block h-2.5 w-2.5 animate-pulse rounded-full bg-red-400" />
+              <span className="text-lg font-bold tracking-[0.3em] text-amber-300">
+                CHANGE LOADOUT — {Math.max(1, Math.ceil(hud?.respawnIn ?? 1))}s
+              </span>
+            </div>
+            <div className="mt-3 rounded-md border border-white/10 bg-white/[0.04] p-3">
+              <LoadoutPicker compact selectedId={loadoutId} onPick={pickLoadout} />
+              <div className="mt-1.5 text-[9px] tracking-widest text-white/40">
+                SLOT 1 PRIMARY · SIDEARM + KNIFE ALWAYS CARRIED
               </div>
             </div>
 
@@ -1183,9 +1488,9 @@ export default function GameShell() {
 
             <Button
               onClick={handleRestart}
-              className="mt-6 h-12 min-h-[44px] w-full cursor-pointer bg-red-600 px-10 text-base font-bold tracking-[0.3em] text-white hover:bg-red-500"
+              className="mt-5 h-12 min-h-[44px] w-full cursor-pointer bg-red-600 px-10 text-base font-bold tracking-[0.3em] text-white hover:bg-red-500"
             >
-              REDEPLOY
+              REDEPLOY NOW
             </Button>
           </div>
         </div>
