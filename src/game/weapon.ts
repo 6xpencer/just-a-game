@@ -24,6 +24,8 @@ export interface WeaponSpec {
   caliber: string;
   mode: FireMode;
   rpm: number;
+  /** Muzzle velocity (m/s) — drives bullet flight delay over distance. */
+  muzzleVel: number;
   damage: number;
   headMult: number;
   pellets: number;
@@ -63,7 +65,7 @@ export interface WeaponSpec {
 export const WEAPON_SPECS: WeaponSpec[] = [
   {
     id: 'm4a1', name: 'M4A1 CARBINE', cls: 'ASSAULT RIFLE', caliber: '5.56', mode: 'auto',
-    rpm: 800, damage: 34, headMult: 2, pellets: 1, magSize: 30, reserveMax: 300,
+    rpm: 800, muzzleVel: 880, damage: 34, headMult: 2, pellets: 1, magSize: 30, reserveMax: 300,
     reloadDur: 2.15, adsTime: 0.22, zoom: 18, spreadHip: 0.027, spreadAds: 0.0032,
     recoilPitch: 0.0135, recoilYaw: 0.0075, effect: 'none', effectDesc: 'Balanced full-auto workhorse — reliable at any range',
     moveMul: 1, sfx: 'rifle',
@@ -71,7 +73,7 @@ export const WEAPON_SPECS: WeaponSpec[] = [
   },
   {
     id: 'ak47', name: 'AK-47', cls: 'ASSAULT RIFLE', caliber: '7.62', mode: 'auto',
-    rpm: 580, damage: 48, headMult: 2, pellets: 1, magSize: 30, reserveMax: 240,
+    rpm: 580, muzzleVel: 760, damage: 48, headMult: 2, pellets: 1, magSize: 30, reserveMax: 240,
     reloadDur: 2.4, adsTime: 0.26, zoom: 18, spreadHip: 0.032, spreadAds: 0.0042,
     recoilPitch: 0.02, recoilYaw: 0.011, effect: 'none', effectDesc: 'Heavy hitter — brutal damage, wild recoil',
     moveMul: 0.98, sfx: 'rifle',
@@ -79,7 +81,7 @@ export const WEAPON_SPECS: WeaponSpec[] = [
   },
   {
     id: 'mp5', name: 'MP5 SMG', cls: 'SUBMACHINE GUN', caliber: '9MM', mode: 'auto',
-    rpm: 920, damage: 25, headMult: 1.9, pellets: 1, magSize: 30, reserveMax: 330,
+    rpm: 920, muzzleVel: 720, damage: 25, headMult: 1.9, pellets: 1, magSize: 30, reserveMax: 330,
     reloadDur: 1.9, adsTime: 0.15, zoom: 14, spreadHip: 0.024, spreadAds: 0.005,
     recoilPitch: 0.009, recoilYaw: 0.006, effect: 'none', effectDesc: 'Blistering fire rate + fastest handling — shred up close',
     moveMul: 1.08, sfx: 'pistol',
@@ -87,7 +89,7 @@ export const WEAPON_SPECS: WeaponSpec[] = [
   },
   {
     id: 'scar', name: 'SCAR-H MARKSMAN', cls: 'MARKSMAN RIFLE', caliber: '7.62', mode: 'semi',
-    rpm: 270, damage: 74, headMult: 2.2, pellets: 1, magSize: 20, reserveMax: 140,
+    rpm: 270, muzzleVel: 840, damage: 74, headMult: 2.2, pellets: 1, magSize: 20, reserveMax: 140,
     reloadDur: 2.5, adsTime: 0.24, zoom: 26, spreadHip: 0.026, spreadAds: 0.0022,
     recoilPitch: 0.019, recoilYaw: 0.007, effect: 'pierce', pierce: 2,
     effectDesc: 'AP rounds punch through 2 extra targets in a line',
@@ -96,7 +98,7 @@ export const WEAPON_SPECS: WeaponSpec[] = [
   },
   {
     id: 'm24', name: 'M24 SNIPER', cls: 'SNIPER RIFLE', caliber: '.308', mode: 'bolt',
-    rpm: 42, damage: 130, headMult: 2.5, pellets: 1, magSize: 5, reserveMax: 50,
+    rpm: 42, muzzleVel: 960, damage: 130, headMult: 2.5, pellets: 1, magSize: 5, reserveMax: 50,
     reloadDur: 3.1, adsTime: 0.34, zoom: 58, spreadHip: 0.05, spreadAds: 0.0006,
     recoilPitch: 0.038, recoilYaw: 0.008, effect: 'none', scope: true,
     effectDesc: 'One shot, one kill — 4x scope with spotter reticle',
@@ -105,7 +107,7 @@ export const WEAPON_SPECS: WeaponSpec[] = [
   },
   {
     id: 'aa12', name: 'AA-12 SHOTGUN', cls: 'COMBAT SHOTGUN', caliber: '12GA', mode: 'auto',
-    rpm: 300, damage: 13, headMult: 1.5, pellets: 8, magSize: 8, reserveMax: 64,
+    rpm: 300, muzzleVel: 400, damage: 13, headMult: 1.5, pellets: 8, magSize: 8, reserveMax: 64,
     reloadDur: 2.8, adsTime: 0.2, zoom: 12, spreadHip: 0.03, spreadAds: 0.02,
     recoilPitch: 0.026, recoilYaw: 0.012, effect: 'none',
     effectDesc: '8-pellet auto-shotgun — deletes anything inside 15m',
@@ -114,7 +116,7 @@ export const WEAPON_SPECS: WeaponSpec[] = [
   },
   {
     id: 'dragon', name: 'VX-9 DRAGON', cls: 'INCENDIARY RIFLE', caliber: '5.56-IX', mode: 'auto',
-    rpm: 640, damage: 30, headMult: 2, pellets: 1, magSize: 30, reserveMax: 210,
+    rpm: 640, muzzleVel: 880, damage: 30, headMult: 2, pellets: 1, magSize: 30, reserveMax: 210,
     reloadDur: 2.3, adsTime: 0.22, zoom: 18, spreadHip: 0.028, spreadAds: 0.0036,
     recoilPitch: 0.015, recoilYaw: 0.008, effect: 'burn', burn: { dps: 9, dur: 3 },
     effectDesc: 'Incendiary rounds — targets burn for 9 dmg/s over 3s',
@@ -123,7 +125,7 @@ export const WEAPON_SPECS: WeaponSpec[] = [
   },
   {
     id: 'gl6', name: 'GL-6 THUMPER', cls: 'GRENADE LAUNCHER', caliber: '40MM', mode: 'semi',
-    rpm: 90, damage: 35, headMult: 1, pellets: 1, splash: { dmg: 55, radius: 3.4 }, magSize: 6, reserveMax: 36,
+    rpm: 90, muzzleVel: 130, damage: 35, headMult: 1, pellets: 1, splash: { dmg: 55, radius: 3.4 }, magSize: 6, reserveMax: 36,
     reloadDur: 3.2, adsTime: 0.26, zoom: 14, spreadHip: 0.02, spreadAds: 0.004,
     recoilPitch: 0.03, recoilYaw: 0.01, effect: 'explosive',
     effectDesc: 'Grenades detonate on impact — 55 AoE splash damage',
@@ -134,7 +136,7 @@ export const WEAPON_SPECS: WeaponSpec[] = [
 
 export const SIDEARM_SPEC: WeaponSpec = {
   id: 'm1911', name: 'M1911 SIDEARM', cls: 'PISTOL', caliber: '.45', mode: 'semi',
-  rpm: 320, damage: 40, headMult: 2, pellets: 1, magSize: 8, reserveMax: 96,
+  rpm: 320, muzzleVel: 380, damage: 40, headMult: 2, pellets: 1, magSize: 8, reserveMax: 96,
   reloadDur: 1.55, adsTime: 0.13, zoom: 12, spreadHip: 0.022, spreadAds: 0.004,
   recoilPitch: 0.017, recoilYaw: 0.006, effect: 'none',
   effectDesc: 'Reliable fallback — hard-hitting semi-auto',
@@ -144,7 +146,7 @@ export const SIDEARM_SPEC: WeaponSpec = {
 
 export const KNIFE_SPEC: WeaponSpec = {
   id: 'knife', name: 'COMBAT KNIFE', cls: 'MELEE', caliber: 'STEEL', mode: 'semi',
-  rpm: 110, damage: 160, headMult: 1.5, pellets: 1, magSize: 0, reserveMax: 0,
+  rpm: 110, muzzleVel: 0, damage: 160, headMult: 1.5, pellets: 1, magSize: 0, reserveMax: 0,
   reloadDur: 0, adsTime: 0.1, zoom: 0, spreadHip: 0, spreadAds: 0,
   recoilPitch: 0, recoilYaw: 0, effect: 'none', melee: true,
   effectDesc: 'One-shot grunts in silence — instant swap',

@@ -9,12 +9,21 @@ import type { SoundEngine } from './audio';
 
 export type EnemyKind = 'grunt' | 'heavy' | 'sniper';
 
+/** Battle sides. Solo survival uses RED players vs OPFOR bots. */
+export type Team = 'red' | 'blue' | 'opfor';
+
+const botIdPrefix = 'bot:';
+export const isBotId = (id: string): boolean => id.startsWith(botIdPrefix);
+export const botNetId = (id: string): number => Number(id.slice(botIdPrefix.length));
+export const makeBotId = (netId: number): string => `${botIdPrefix}${netId}`;
+
 /** One combatant the AI may engage (local player first, then squad mates). */
 export interface CombatTarget {
   id: string;
   name: string;
   pos: THREE.Vector3; // chest height
   alive: boolean;
+  team: Team;
 }
 
 /** One enemy shot, batched by the host for multiplayer relay. */
@@ -25,6 +34,7 @@ export interface NetShot {
   t: string | null; // target player id when the shot lands
   d: number; // damage
   k: string; // killer name
+  v: number; // bullet velocity m/s (flight-delay on remote clients)
 }
 
 export interface CombatCtx {
@@ -33,10 +43,23 @@ export interface CombatCtx {
   playerAlive: boolean;
   world: World;
   sfx: SoundEngine;
-  spawnTracer: (from: THREE.Vector3, to: THREE.Vector3, variant?: 'normal' | 'sniper') => void;
+  spawnTracer: (
+    from: THREE.Vector3,
+    to: THREE.Vector3,
+    variant?: 'normal' | 'sniper',
+    speed?: number
+  ) => void;
   muzzleFlash: (pos: THREE.Vector3) => void;
-  damageTarget: (targetId: string, dmg: number, fromPos: THREE.Vector3, killer: string) => void;
+  damageTarget: (
+    targetId: string,
+    dmg: number,
+    fromPos: THREE.Vector3,
+    killer: string,
+    killerId?: string
+  ) => void;
   firePing: (angleDeg: number, big: boolean) => void;
+  /** Run a callback later (bullet flight time). Processed by the game loop. */
+  schedule: (delaySec: number, fn: () => void) => void;
   time: number;
   recordShot?: (shot: NetShot) => void; // host-only: batch shots for relay
 }
@@ -53,6 +76,10 @@ interface KindStats {
   dmg: number;
   acc: number;
   aimTime: number;
+  /** Bullet speed (m/s) — damage lands after distance/velocity delay. */
+  bulletVel: number;
+  /** How long the bot hides behind cover before peeking (multiplier). */
+  holdMul: number;
   scale: number;
   moveWhileFire: boolean;
   score: number;
@@ -62,18 +89,21 @@ interface KindStats {
 
 export const KIND_STATS: Record<EnemyKind, KindStats> = {
   grunt: {
-    hp: 100, speed: 3.5, aggroRange: 34, engageRange: 170, preferred: 13,
+    hp: 100, speed: 3.5, aggroRange: 34, engageRange: 46, preferred: 13,
     burst: 3, burstGap: 0.13, cooldown: 1.6, dmg: 9, acc: 0.34, aimTime: 0.55,
+    bulletVel: 700, holdMul: 0.8,
     scale: 1, moveWhileFire: true, score: 100, ammoDrop: 0.42, healthDrop: 0.24,
   },
   heavy: {
-    hp: 250, speed: 2.3, aggroRange: 30, engageRange: 130, preferred: 10,
+    hp: 250, speed: 2.3, aggroRange: 30, engageRange: 38, preferred: 10,
     burst: 6, burstGap: 0.09, cooldown: 2.1, dmg: 8, acc: 0.3, aimTime: 0.7,
+    bulletVel: 700, holdMul: 1.15,
     scale: 1.16, moveWhileFire: false, score: 200, ammoDrop: 0.55, healthDrop: 0.3,
   },
   sniper: {
-    hp: 110, speed: 2.7, aggroRange: 58, engageRange: 240, preferred: 33,
+    hp: 110, speed: 2.7, aggroRange: 58, engageRange: 95, preferred: 33,
     burst: 1, burstGap: 0, cooldown: 2.6, dmg: 23, acc: 0.62, aimTime: 1.0,
+    bulletVel: 950, holdMul: 1.7,
     scale: 1.02, moveWhileFire: false, score: 175, ammoDrop: 0.48, healthDrop: 0.26,
   },
 };
@@ -93,6 +123,9 @@ export class Enemy {
   readonly stats: KindStats;
   dead = false;
   removeMe = false;
+  /** Battle side. 'opfor' bots fight every player; 'red'/'blue' team bots
+   *  only engage the opposite side (team deathmatch). */
+  team: Team = 'opfor';
 
   protected pos = new THREE.Vector3();
   protected yaw = 0;
@@ -110,7 +143,16 @@ export class Enemy {
   protected walkPhase = Math.random() * 6;
   protected alerted = false;
   pinned = false; // QA: immobile target
-  protected losProbeT = Math.random() * 0.5; // staggered long-range sight checks
+  protected losProbeT = Math.random() * 0.5; // staggered sight checks
+
+  // cover-and-peek combat behavior (fight like a player: hide, then peek-fire)
+  protected coverState: 'open' | 'moving' | 'hold' | 'peek' = 'open';
+  protected coverPos: THREE.Vector3 | null = null;
+  protected coverRepathT = 0;
+  protected holdTimer = 0;
+  protected peekDir: THREE.Vector3 | null = null;
+  protected peekFireT = 0;
+  protected noCoverT = 0;
 
   // multiplayer / multi-target
   netId = 0;
@@ -273,6 +315,23 @@ export class Enemy {
     this.alerted = true;
   }
 
+  /** Color-coded shoulder patches so team bots read as RED/BLUE in the field. */
+  setTeamVisual(team: Team) {
+    this.team = team;
+    if (team === 'opfor') return;
+    const color = team === 'red' ? 0xd8402f : 0x2f7fd8;
+    const mk = (side: 1 | -1) => {
+      const patch = new THREE.Mesh(
+        new THREE.BoxGeometry(0.05, 0.14, 0.2),
+        new THREE.MeshStandardMaterial({ color, roughness: 0.6, emissive: color, emissiveIntensity: 0.25 })
+      );
+      patch.position.set(0.26 * side, 1.32, 0);
+      this.group.add(patch);
+    };
+    mk(1);
+    mk(-1);
+  }
+
   /** Ray vs head sphere + body cylinder. Returns hit part & distance. */
   hitTest(
     origin: THREE.Vector3,
@@ -341,16 +400,16 @@ export class Enemy {
     }
     this.flinchT = Math.max(0, this.flinchT - dt);
 
-    // ---- target selection (nearest living combatant, re-evaluated periodically)
+    // ---- target selection (nearest LIVING OPPOSING combatant, re-evaluated)
     this.retargetT -= dt;
     const cur = ctx.targets[this.targetIdx];
-    if (!cur || !cur.alive || this.retargetT <= 0) {
+    if (!cur || !cur.alive || cur.team === this.team || this.retargetT <= 0) {
       this.retargetT = 2 + Math.random() * 1.5;
       let best = -1;
       let bestD = Infinity;
       for (let i = 0; i < ctx.targets.length; i++) {
         const t = ctx.targets[i];
-        if (!t.alive) continue;
+        if (!t.alive || t.team === this.team) continue;
         const d = (t.pos.x - this.pos.x) ** 2 + (t.pos.z - this.pos.z) ** 2;
         if (d < bestD) {
           bestD = d;
@@ -359,7 +418,9 @@ export class Enemy {
       }
       if (best >= 0) this.targetIdx = best;
     }
-    this.tgt = ctx.targets[this.targetIdx] ?? ctx.targets[0] ?? null;
+    this.tgt = ctx.targets[this.targetIdx] && ctx.targets[this.targetIdx].team !== this.team
+      ? ctx.targets[this.targetIdx]
+      : null;
 
     const toPlayer = this.tgt ? new THREE.Vector3().subVectors(this.tgt.pos, this.pos) : null;
     toPlayer?.setY(0);
@@ -368,9 +429,9 @@ export class Enemy {
     if (this.tgt && toPlayer && !this.alerted && dist < this.stats.aggroRange) {
       this.alerted = true;
     }
-    // long-range sight: if they can SEE a combatant they open fire no matter
-    // the distance (staggered LOS probe to keep it cheap)
-    if (this.tgt && toPlayer && !this.alerted && this.losProbeT <= 0 && dist < 230) {
+    // sight detection: a bot that SEES an opposing combatant engages — but
+    // bullets and aggression stay inside sane weapon range (no 200m laser bots)
+    if (this.tgt && toPlayer && !this.alerted && this.losProbeT <= 0 && dist < this.stats.engageRange + 25) {
       this.losProbeT = 0.4 + Math.random() * 0.35;
       const eye = new THREE.Vector3(this.pos.x, this.pos.y + 1.5, this.pos.z);
       if (ctx.world.hasLOS(eye, this.tgt.pos)) this.alerted = true;
@@ -393,18 +454,29 @@ export class Enemy {
 
   private updateWander(dt: number, ctx: CombatCtx) {
     this.cooldown = Math.max(this.cooldown, 0.6);
+    this.coverState = 'open';
+    this.coverPos = null;
     if (this.wanderWait > 0) {
       this.wanderWait -= dt;
+      // patrol pause: scan the area like a soldier would
+      this.yaw += Math.sin(ctx.time * 0.7 + this.walkPhase) * dt * 0.7;
       return;
     }
     if (!this.wanderTarget) {
-      const a = Math.random() * Math.PI * 2;
-      const r = 4 + Math.random() * 12;
-      this.wanderTarget = new THREE.Vector3(
-        this.pos.x + Math.cos(a) * r,
-        0,
-        this.pos.z + Math.sin(a) * r
-      );
+      // purposeful patrol: hop between cover spots near the current position,
+      // only falling back to random wandering when no cover is around
+      const patrol = ctx.world.findCoverPoint(this.pos, null, 26);
+      if (patrol && Math.random() < 0.75) {
+        this.wanderTarget = patrol;
+      } else {
+        const a = Math.random() * Math.PI * 2;
+        const r = 4 + Math.random() * 12;
+        this.wanderTarget = new THREE.Vector3(
+          this.pos.x + Math.cos(a) * r,
+          0,
+          this.pos.z + Math.sin(a) * r
+        );
+      }
     }
     const to = new THREE.Vector3().subVectors(this.wanderTarget, this.pos);
     to.y = 0;
@@ -416,6 +488,11 @@ export class Enemy {
     this.moveDir(to.normalize(), this.stats.speed * 0.45, dt, ctx);
   }
 
+  /**
+   * Player-style combat: close distance, dive behind cover, hide, then PEEK
+   * out to deliver a burst before ducking back. Falls back to strafing when
+   * no cover is available.
+   */
   private updateCombat(dt: number, ctx: CombatCtx, dist: number, toPlayer: THREE.Vector3) {
     // face player
     const targetYaw = Math.atan2(-toPlayer.x, -toPlayer.z) + Math.PI;
@@ -427,19 +504,86 @@ export class Enemy {
     const stats = this.stats;
     const aimFrom = new THREE.Vector3(this.pos.x, this.pos.y + 1.4, this.pos.z);
     const los = this.tgt ? ctx.world.hasLOS(aimFrom, this.tgt.pos) : false;
+    const tgtEye = this.tgt
+      ? new THREE.Vector3(this.tgt.pos.x, this.tgt.pos.y + 0.2, this.tgt.pos.z)
+      : null;
 
-    // movement
+    // ---------------- cover state machine ----------------
+    this.coverRepathT -= dt;
+    this.noCoverT = Math.max(0, this.noCoverT - dt);
+
+    if (this.coverState === 'open') {
+      // look for cover when exposed (throttled — finding cover scans the world)
+      if (!this.pinned && tgtEye && this.coverRepathT <= 0) {
+        this.coverRepathT = 1.2 + Math.random();
+        const c = ctx.world.findCoverPoint(this.pos, tgtEye, 17);
+        if (c) {
+          this.coverPos = c;
+          this.coverState = 'moving';
+        } else {
+          this.noCoverT = 2.5; // open-field fight for a while
+        }
+      }
+    }
+
     let moving = false;
-    const wantShoot = los && dist < stats.engageRange;
-    if (!this.pinned && (stats.moveWhileFire || !wantShoot)) {
+    const inCoverCycle = this.coverState === 'moving' || this.coverState === 'hold';
+
+    if (this.coverState === 'moving' && this.coverPos) {
+      const toCover = new THREE.Vector3().subVectors(this.coverPos, this.pos);
+      toCover.y = 0;
+      if (toCover.length() < 0.7) {
+        this.coverState = 'hold';
+        this.holdTimer = (0.7 + Math.random() * 1.4) * stats.holdMul;
+      } else {
+        this.moveDir(toCover.normalize(), stats.speed * 0.9, dt, ctx);
+        moving = true;
+      }
+    } else if (this.coverState === 'hold') {
+      // hidden: hold tight (small stance shifts), then peek out to fire
+      this.holdTimer -= dt;
+      if (this.holdTimer <= 0) {
+        const perp = new THREE.Vector3(-toPlayer.z, 0, toPlayer.x);
+        // prefer the peek side that actually restores line of sight
+        const probe = (s: number) => {
+          if (!this.coverPos || !tgtEye) return false;
+          const p = this.coverPos.clone().addScaledVector(perp, s * 1.6);
+          return ctx.world.hasLOS(tgtEye, new THREE.Vector3(p.x, 1.4, p.z));
+        };
+        const side = probe(1) ? 1 : probe(-1) ? -1 : this.strafeDir;
+        this.peekDir = perp.multiplyScalar(side).normalize();
+        this.coverState = 'peek';
+        this.peekFireT = 1.1 + Math.random() * 1.3;
+      }
+    } else if (this.coverState === 'peek') {
+      // step out of cover; fire while the sight line is open, then duck back
+      this.peekFireT -= dt;
+      if (this.peekDir) {
+        this.moveDir(this.peekDir, stats.speed * 0.5, dt, ctx);
+        moving = true;
+      }
+      const done = this.peekFireT <= 0 || (this.burstLeft === 0 && this.cooldown > stats.cooldown * 0.5);
+      if (done && this.coverPos) {
+        this.coverState = 'moving';
+        // refresh the hide spot (target may have flanked)
+        if (tgtEye) {
+          const c = ctx.world.findCoverPoint(this.pos, tgtEye, 14);
+          if (c) this.coverPos = c;
+        }
+      } else if (done) {
+        this.coverState = 'open';
+      }
+    }
+
+    // classic advance / retreat when not using cover (or no cover found)
+    if (!inCoverCycle && this.coverState !== 'peek' && !this.pinned) {
       if (dist > stats.preferred + 3) {
         this.moveDir(toPlayer, stats.speed, dt, ctx);
         moving = true;
-      } else if (dist < stats.preferred - 4) {
+      } else if (dist < stats.preferred - 4 || (los && this.noCoverT > 0 && Math.random() < dt * 0.8)) {
         this.moveDir(toPlayer.clone().negate(), stats.speed * 0.7, dt, ctx);
         moving = true;
       } else {
-        // strafe
         this.strafeTimer -= dt;
         if (this.strafeTimer <= 0) {
           this.strafeTimer = 1.2 + Math.random() * 1.8;
@@ -452,11 +596,11 @@ export class Enemy {
     }
     this.lastMoving = moving;
 
-    // firing — aim builds while stationary; moveWhileFire types (grunts)
-    // CAN fire on the move with a slight aim-rate penalty. This ensures ALL
-    // enemy kinds actively shoot at the player, not just stationary ones.
+    // firing — only while the target is actually visible (peeking or open)
+    // and inside real weapon range; aim builds faster when stationary
+    const wantShoot = los && dist < stats.engageRange && this.coverState !== 'hold';
     if (wantShoot) {
-      this.aimT += dt * (moving ? (stats.moveWhileFire ? 0.7 : 0) : 1);
+      this.aimT += dt * (moving ? (stats.moveWhileFire ? 0.7 : 0.25) : 1);
       if (stats.moveWhileFire) this.aimT = Math.max(this.aimT, 0.35);
     } else if (!stats.moveWhileFire) {
       this.aimT = Math.max(0, this.aimT - dt * 0.5);
@@ -482,22 +626,25 @@ export class Enemy {
       this.aimT = 0;
       this.cooldown = stats.cooldown + Math.random() * 0.8;
       if (this.kind === 'sniper') ctx.sfx.sniperCharge(dist);
+      // after firing from the open, seek cover (hide-and-shoot rhythm)
+      if (this.coverState === 'open' && !this.pinned) this.coverRepathT = Math.min(this.coverRepathT, 0.35);
     }
   }
 
   private moveDir(dir: THREE.Vector3, speed: number, dt: number, ctx: CombatCtx) {
-    const next = this.pos.clone().addScaledVector(dir, speed * dt);
-    const before = next.clone();
+    const target = this.pos.clone().addScaledVector(dir, speed * dt);
+    const next = target.clone();
     ctx.world.resolveCircle(next, 0.45, 1.7);
-    // if fully blocked, try sliding at 60°
-    if (next.distanceToSquared(before) < (speed * dt * 0.25) ** 2) {
+    // small displacement from the intended step => the way is clear
+    if (next.distanceToSquared(target) < (speed * dt * 0.25) ** 2) {
+      this.pos.copy(next);
+    } else {
+      // fully blocked: slide at 90°
       const alt = new THREE.Vector3(-dir.z, 0, dir.x).multiplyScalar(this.strafeDir);
       const n2 = this.pos.clone().addScaledVector(alt, speed * dt);
       ctx.world.resolveCircle(n2, 0.45, 1.7);
       this.pos.copy(n2);
       this.strafeTimer = Math.min(this.strafeTimer, 0.4);
-    } else {
-      this.pos.copy(next);
     }
     this.pos.y = 0;
   }
@@ -526,9 +673,15 @@ export class Enemy {
       target.y += (Math.random() - 0.5) * off;
       target.z += (Math.random() - 0.5) * 2 * off;
     }
+    const vel = this.stats.bulletVel;
     ctx.spawnTracer(muzzle, target, this.kind === 'sniper' ? 'sniper' : 'normal');
+    // realistic bullet flight: the hit lands after distance / muzzle velocity
     if (hitRoll && tgt && tgt.alive) {
-      ctx.damageTarget(tgt.id, this.stats.dmg, this.pos.clone(), this.kindName());
+      const dmg = this.stats.dmg;
+      const from = this.pos.clone();
+      const killer = this.kindName();
+      const tid = tgt.id;
+      ctx.schedule(dist / vel, () => ctx.damageTarget(tid, dmg, from, killer));
     }
     ctx.recordShot?.({
       x: muzzle.x, y: muzzle.y, z: muzzle.z,
@@ -537,6 +690,7 @@ export class Enemy {
       t: hitRoll && tgt && tgt.alive ? tgt.id : null,
       d: this.stats.dmg,
       k: this.kindName(),
+      v: vel,
     });
   }
 
@@ -660,14 +814,15 @@ interface BossProfile {
 
 const BOSS_PROFILES: Record<BossKind, BossProfile> = {
   JUGGERNAUT: {
-    hp: 620, speed: 1.8, engage: 140, preferred: 11, burst: 10, burstGap: 0.085,
+    hp: 620, speed: 1.8, engage: 46, preferred: 11, burst: 10, burstGap: 0.085,
     cooldown: 2.4, dmg: 6, acc: 0.24, aimTime: 0.8, scale: 1.55, score: 1500,
   },
   WARLORD: {
-    hp: 440, speed: 2.9, engage: 190, preferred: 20, burst: 2, burstGap: 0.3,
+    hp: 440, speed: 2.9, engage: 68, preferred: 20, burst: 2, burstGap: 0.3,
     cooldown: 1.8, dmg: 16, acc: 0.5, aimTime: 0.6, scale: 1.3, score: 1500,
   },
 };
+const BOSS_BULLET_VEL = 800;
 
 export class Boss {
   readonly kind: BossKind;
@@ -979,8 +1134,13 @@ export class Boss {
       target.z += (Math.random() - 0.5) * 2 * off;
     }
     ctx.spawnTracer(muzzle, target, 'sniper');
+    // bullet flight delay — damage lands when the round arrives
     if (hitRoll && tgt && tgt.alive) {
-      ctx.damageTarget(tgt.id, this.profile.dmg, this.pos.clone(), `${this.kind} (Lv.${this.level})`);
+      const dmg = this.profile.dmg;
+      const killer = `${this.kind} (Lv.${this.level})`;
+      const from = this.pos.clone();
+      const tid = tgt.id;
+      ctx.schedule(dist / BOSS_BULLET_VEL, () => ctx.damageTarget(tid, dmg, from, killer));
     }
     ctx.recordShot?.({
       x: muzzle.x, y: muzzle.y, z: muzzle.z,
@@ -989,6 +1149,7 @@ export class Boss {
       t: hitRoll && tgt && tgt.alive ? tgt.id : null,
       d: this.profile.dmg,
       k: `${this.kind} (Lv.${this.level})`,
+      v: BOSS_BULLET_VEL,
     });
   }
 
@@ -1105,7 +1266,7 @@ export class TracerPool {
     }
   }
 
-  spawn(from: THREE.Vector3, to: THREE.Vector3, variant: 'normal' | 'sniper' = 'normal') {
+  spawn(from: THREE.Vector3, to: THREE.Vector3, variant: 'normal' | 'sniper' = 'normal', speed = 700) {
     const mesh = this.free.pop();
     if (!mesh) return;
     const dist = from.distanceTo(to);
@@ -1122,7 +1283,8 @@ export class TracerPool {
       from: from.clone(),
       to: to.clone(),
       t: 0,
-      dur: Math.max(0.05, dist / 340),
+      // tracer streak matches the real bullet flight time (distance / speed)
+      dur: Math.max(0.03, dist / Math.max(90, speed)),
       len,
     });
   }
@@ -1335,6 +1497,7 @@ export interface NetEnemySnap {
   ry: number;
   st: 'wander' | 'combat' | 'dead';
   hp: number;
+  tm?: 'r' | 'b'; // team marker (team deathmatch bots)
   boss?: number;
   bk?: string;
   bl?: number;
@@ -1353,6 +1516,7 @@ export interface NetPlayerState {
   alive: boolean;
   kills?: number;
   host?: boolean;
+  team?: 'red' | 'blue';
 }
 
 /** Client-side mirror of a host-simulated enemy (visuals + hitbox only). */
@@ -1372,6 +1536,9 @@ export class RemoteEnemy extends Enemy {
     this.netYaw = s.ry;
     this.hp = s.hp;
     this.netState = s.st;
+    if (s.tm && this.team === 'opfor') {
+      this.setTeamVisual(s.tm === 'r' ? 'red' : 'blue');
+    }
     if (s.st === 'dead' && !this.dead) this.die();
   }
 
@@ -1452,7 +1619,8 @@ export class RemotePlayer {
   readonly id: string;
   name: string;
   isHost: boolean;
-  /** PvP mode (no bots): nameplate turns hostile red. */
+  team: 'red' | 'blue' = 'red';
+  /** True when this operator is on the OTHER team (nameplate turns hostile). */
   hostile = false;
   alive = true;
   hp = 100;
@@ -1561,11 +1729,13 @@ export class RemotePlayer {
     ctx.clearRect(0, 0, 256, 64);
     ctx.font = 'bold 26px monospace';
     ctx.textAlign = 'center';
-    const nameColor = this.hostile ? '#ff8a76' : '#7df29b';
+    // team identity + hostility: enemies read red, teammates wear their color
+    const nameColor = this.hostile ? '#ff5a4a' : this.team === 'blue' ? '#6cb8ff' : '#ff9d8a';
+    const label = `${this.hostile ? '▾ ' : ''}${this.name}${this.isHost ? ' ★' : ''}`;
     ctx.fillStyle = 'rgba(0,0,0,0.55)';
-    ctx.fillText(this.name + (this.isHost ? ' ★' : ''), 129, 29);
+    ctx.fillText(label, 129, 29);
     ctx.fillStyle = nameColor;
-    ctx.fillText(this.name + (this.isHost ? ' ★' : ''), 128, 28);
+    ctx.fillText(label, 128, 28);
     // hp bar
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
     ctx.fillRect(64, 40, 128, 9);
@@ -1579,11 +1749,13 @@ export class RemotePlayer {
     this.lastHpDrawn = this.hp;
   }
 
-  /** Switch friendly/hostile nameplate styling (PvP mode). */
-  setHostile(h: boolean) {
-    if (this.hostile === h) return;
-    this.hostile = h;
-    this.drawPlate();
+  /** Set this operator's team and flag hostility against my own team. */
+  setTeam(team: 'red' | 'blue', myTeam: 'red' | 'blue') {
+    const hostile = team !== myTeam;
+    const redraw = hostile !== this.hostile || team !== this.team;
+    this.team = team;
+    this.hostile = hostile;
+    if (redraw) this.drawPlate();
   }
 
   applyState(s: NetPlayerState) {
@@ -1594,6 +1766,7 @@ export class RemotePlayer {
     this.hp = s.hp;
     this.alive = s.alive;
     this.kills = s.kills ?? this.kills;
+    if (s.team === 'red' || s.team === 'blue') this.team = s.team;
     this.group.visible = s.alive;
     if (this.hp !== this.lastHpDrawn) this.drawPlate();
   }

@@ -105,6 +105,8 @@ export class World {
   readonly scene: THREE.Scene;
   readonly colliders: BoxCollider[] = [];
   readonly spawnPoints: THREE.Vector3[] = [];
+  /** Precomputed hide/cover spots hugging every obstacle (bot AI + patrols). */
+  readonly coverPoints: THREE.Vector3[] = [];
   readonly playerStart = new THREE.Vector3(0, 0, 96);
   readonly half = WORLD_HALF;
   private sun: THREE.DirectionalLight;
@@ -122,6 +124,81 @@ export class World {
     this.buildTreeLine();
     this.buildDistantHills();
     this.collectSpawnPoints();
+    this.collectCoverPoints();
+  }
+
+  /** Sample standing spots around every solid obstacle — bots use these to
+   *  take cover, peek out to fire, and patrol between positions. */
+  private collectCoverPoints() {
+    const OFF = 0.95; // standoff from the box face
+    for (const c of this.colliders) {
+      if (c.maxY < 0.8) continue; // too low to hide behind
+      if (c.minY > 2.2) continue; // overhead only
+      const w = c.maxX - c.minX;
+      const d = c.maxZ - c.minZ;
+      const cx = (c.minX + c.maxX) / 2;
+      const cz = (c.minZ + c.maxZ) / 2;
+      // two points per side (quarter positions) for big boxes, one for small
+      const sides: Array<[number, number, number, number]> = [
+        [c.minX - OFF, cz - d / 4, c.minX - OFF, cz + d / 4], // -X face
+        [c.maxX + OFF, cz - d / 4, c.maxX + OFF, cz + d / 4], // +X face
+        [cx - w / 4, c.minZ - OFF, cx + w / 4, c.minZ - OFF], // -Z face
+        [cx - w / 4, c.maxZ + OFF, cx + w / 4, c.maxZ + OFF], // +Z face
+      ];
+      for (const [x1, z1, x2, z2] of sides) {
+        for (const [x, z] of w > 2.5 || d > 2.5 ? [[x1, z1], [x2, z2]] : [[(x1 + x2) / 2, (z1 + z2) / 2]]) {
+          if (Math.abs(x) < WORLD_HALF - 1 && Math.abs(z) < WORLD_HALF - 1) {
+            this.coverPoints.push(new THREE.Vector3(x, 0, z));
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Find a nearby spot that breaks line of sight to the threat (cover).
+   * Body-height rays count: hiding behind a low wall with the head peeking
+   * over is exactly how players use jersey barriers. Pass threatEye = null
+   * to just grab a patrol spot near `near`.
+   */
+  findCoverPoint(near: THREE.Vector3, threatEye: THREE.Vector3 | null, maxDist = 20): THREE.Vector3 | null {
+    let best: THREE.Vector3 | null = null;
+    let bestScore = -Infinity;
+    let checked = 0;
+    for (const p of this.coverPoints) {
+      const dx = p.x - near.x;
+      const dz = p.z - near.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 > maxDist * maxDist) continue;
+      if (++checked > 260) break;
+      let score = -Math.sqrt(d2); // prefer close spots
+      if (threatEye) {
+        const body = new THREE.Vector3(p.x, 0.7, p.z);
+        const head = new THREE.Vector3(p.x, 1.4, p.z);
+        const bodyBlocked = !this.hasLOS(threatEye, body);
+        if (!bodyBlocked) continue; // fully exposed — not cover
+        if (this.hasLOS(threatEye, head)) {
+          score += 1; // low cover: body hidden, can fire over the top
+        } else {
+          score += 4; // full cover: head hidden too (hard peek)
+        }
+        const toThreat = Math.hypot(threatEye.x - p.x, threatEye.z - p.z);
+        if (toThreat < 5) continue; // too close to the threat
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = p;
+      }
+    }
+    // small jitter so multiple bots don't stack on the same spot
+    if (best) {
+      best = new THREE.Vector3(
+        best.x + (Math.random() - 0.5) * 0.7,
+        0,
+        best.z + (Math.random() - 0.5) * 0.7
+      );
+    }
+    return best;
   }
 
   // ------------------------------------------------------------------ light

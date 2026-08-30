@@ -21,6 +21,7 @@ export interface NetShotMsg {
   t: string | null;
   d: number;
   k: string;
+  v?: number; // bullet velocity (flight delay on clients)
 }
 
 export interface NetDieMsg {
@@ -51,12 +52,19 @@ export interface NetHitReport {
   ix?: number;
   iy?: number;
   iz?: number;
+  /** Shooter origin + bullet velocity — the host honors the flight delay. */
+  ox?: number;
+  oy?: number;
+  oz?: number;
+  v?: number;
 }
 
 export interface NetPkDmgMsg {
   tid: string;
   d: number;
   kn: string;
+  /** Killer id (player socket id or bot id) for team scoring. */
+  ki?: string;
   sx: number;
   sy: number;
   sz: number;
@@ -66,7 +74,11 @@ export interface LobbyPlayer {
   id: string;
   name: string;
   host: boolean;
+  team: 'red' | 'blue';
+  ready: boolean;
 }
+
+export type TeamSize = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
 
 export interface NetEngineHandlers {
   onPlayersState(list: NetPlayerState[]): void;
@@ -83,6 +95,10 @@ export interface NetEngineHandlers {
   onRestart(): void;
   /** Host relays a PvP damage application to the victim. */
   onPkDmg(m: NetPkDmgMsg): void;
+  /** Host: relayed player-vs-player kill (team scoring). */
+  onPkill(m: { kid?: string }): void;
+  /** Clients: authoritative team score from the host. */
+  onScore(m: { red: number; blue: number }): void;
 }
 
 interface JoinAck {
@@ -93,6 +109,7 @@ interface JoinAck {
   players?: LobbyPlayer[];
   started?: boolean;
   bots?: boolean;
+  teamSize?: number;
 }
 
 export class NetClient {
@@ -104,10 +121,11 @@ export class NetClient {
   connected = false;
 
   // lobby-level callbacks (React)
-  onLobby: (players: LobbyPlayer[], bots?: boolean) => void = () => undefined;
+  onLobby: (players: LobbyPlayer[], bots?: boolean, teamSize?: number) => void = () => undefined;
   onBots: (bots: boolean) => void = () => undefined;
   onPromoted: (isHost: boolean) => void = () => undefined;
   onStart: () => void = () => undefined;
+  onStartError: (error: string) => void = () => undefined;
   onDisbanded: () => void = () => undefined;
 
   private engine: NetEngineHandlers | null = null;
@@ -139,8 +157,8 @@ export class NetClient {
         this.pendingJoin = null;
       }
     });
-    this.socket.on('mp:players', (m: { players: LobbyPlayer[]; bots?: boolean }) => {
-      this.onLobby(m.players, m.bots);
+    this.socket.on('mp:players', (m: { players: LobbyPlayer[]; bots?: boolean; teamSize?: number }) => {
+      this.onLobby(m.players, m.bots, m.teamSize);
       if (typeof m.bots === 'boolean') this.onBots(m.bots);
     });
     this.socket.on('mp:bots', (m: { bots: boolean }) => this.onBots(!!m.bots));
@@ -149,6 +167,9 @@ export class NetClient {
       this.onPromoted(this.isHost);
     });
     this.socket.on('mp:started', () => this.onStart());
+    this.socket.on('mp:startError', (m: { error?: string }) =>
+      this.onStartError(m?.error ?? 'CANNOT START YET')
+    );
     this.socket.on('mp:hostLeft', () => {
       this.onDisbanded();
       this.engine?.onHostLeft();
@@ -157,6 +178,8 @@ export class NetClient {
     this.socket.on('mp:feed', (m: { text: string; head: boolean }) => {
       this.engine?.onFeed(m.text, m.head);
     });
+    this.socket.on('mp:pkill', (m: { kid?: string }) => this.engine?.onPkill(m));
+    this.socket.on('e:score', (m: { red: number; blue: number }) => this.engine?.onScore(m));
 
     // in-game relays
     this.socket.on('mp:ps', (m: { list: NetPlayerState[] }) => this.engine?.onPlayersState(m.list));
@@ -195,15 +218,15 @@ export class NetClient {
     });
   }
 
-  create(name: string, bots = true): Promise<JoinAck> {
-    return this.joinOp('mp:create', name, '', bots);
+  create(name: string, bots = true, teamSize: TeamSize = 2): Promise<JoinAck> {
+    return this.joinOp('mp:create', name, '', bots, teamSize);
   }
 
   join(code: string, name: string): Promise<JoinAck> {
     return this.joinOp('mp:join', name, code);
   }
 
-  private joinOp(ev: string, name: string, code: string, bots = true): Promise<JoinAck> {
+  private joinOp(ev: string, name: string, code: string, bots = true, teamSize: TeamSize = 2): Promise<JoinAck> {
     return new Promise((resolve) => {
       const timer = window.setTimeout(() => {
         if (this.pendingJoin) {
@@ -221,7 +244,7 @@ export class NetClient {
         }
         resolve(ack);
       };
-      this.socket.emit(ev, { name, code, bots });
+      this.socket.emit(ev, { name, code, bots, teamSize });
     });
   }
 
@@ -245,6 +268,16 @@ export class NetClient {
   /** Host toggles the AI-bots room option (lobby only). */
   setBots(bots: boolean) {
     this.socket.emit('mp:bots', { bots });
+  }
+
+  /** Lobby: pick a side (RED / BLUE) — free choice, teams may be uneven. */
+  setTeam(team: 'red' | 'blue') {
+    this.socket.emit('mp:team', { team });
+  }
+
+  /** Lobby: ready up. The host can only start when EVERY player is ready. */
+  setReady(ready: boolean) {
+    this.socket.emit('mp:ready', { ready });
   }
 
   leave() {
@@ -283,9 +316,13 @@ export class NetClient {
     fx?: string,
     ix?: number,
     iy?: number,
-    iz?: number
+    iz?: number,
+    ox?: number,
+    oy?: number,
+    oz?: number,
+    v?: number
   ) {
-    this.socket.emit('p:hit', { i, d, h, boss, fx, ix, iy, iz });
+    this.socket.emit('p:hit', { i, d, h, boss, fx, ix, iy, iz, ox, oy, oz, v });
   }
 
   /** PvP: report a hit on another PLAYER (host validates & applies). */
@@ -298,6 +335,11 @@ export class NetClient {
     this.socket.emit('p:pkdmg', m);
   }
 
+  /** Host → everyone: authoritative team score. */
+  sendScore(m: { red: number; blue: number }) {
+    this.socket.emit('e:score', m);
+  }
+
   sendTake(pid: string) {
     this.socket.emit('p:take', { pid });
   }
@@ -306,8 +348,8 @@ export class NetClient {
     this.socket.emit('p:shot', { x, y, z });
   }
 
-  sendDied(killer: string) {
-    this.socket.emit('p:died', { killer });
+  sendDied(killer: string, killerId = '') {
+    this.socket.emit('p:died', { killer, kid: killerId });
   }
 
   sendRespawn(x: number, z: number) {

@@ -1,10 +1,11 @@
 /**
- * OPERATION SANDSTORM — multiplayer squad server.
+ * OPERATION SANDSTORM — multiplayer team match server.
  *
  * socket.io relay on port 3003 (reached via the Caddy gateway using
  * `/?XTransformPort=3003`). The server owns:
- *   - squad rooms with 5-character join codes
- *   - lobby membership + host promotion
+ *   - team rooms (RED vs BLUE) with 5-character join codes
+ *   - match size 1v1 .. 10v10 (room capacity = teamSize * 2)
+ *   - team choice + READY gating (host can only start when EVERYONE is ready)
  *   - relaying host-authoritative enemy snapshots / shots / deaths / pickups
  *   - aggregating player states at ~15 Hz
  *
@@ -13,12 +14,15 @@
 import { Server } from 'socket.io';
 
 const PORT = 3003;
-const MAX_PLAYERS = 4;
+
+type Side = 'red' | 'blue';
 
 interface Player {
   id: string;
   name: string;
   host: boolean;
+  team: Side;
+  ready: boolean;
   state: Record<string, unknown> | null;
 }
 
@@ -26,8 +30,10 @@ interface Room {
   code: string;
   players: Map<string, Player>;
   started: boolean;
-  /** AI bots enabled (default). When off, the match is PvP. */
+  /** AI bots enabled (default). When off, only humans fight. */
   bots: boolean;
+  /** Players per side (1..10). */
+  teamSize: number;
 }
 
 const rooms = new Map<string, Room>();
@@ -50,14 +56,22 @@ const cleanName = (n: unknown, fb: string): string => {
   return s || fb;
 };
 
+const clampTeamSize = (v: unknown): number => {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) ? Math.min(10, Math.max(1, n)) : 2;
+};
+
 function playersPayload(room: Room) {
   return {
     players: [...room.players.values()].map((p) => ({
       id: p.id,
       name: p.name,
       host: p.host,
+      team: p.team,
+      ready: p.ready,
     })),
     bots: room.bots,
+    teamSize: room.teamSize,
     started: room.started,
   };
 }
@@ -103,15 +117,23 @@ io.on('connection', (socket) => {
 
   // ------------------------------------------------------------ lobby
 
-  socket.on('mp:create', (msg?: { name?: string; bots?: boolean }) => {
+  socket.on('mp:create', (msg?: { name?: string; bots?: boolean; teamSize?: number }) => {
     leaveRoom();
     const code = genCode();
-    const r: Room = { code, players: new Map(), started: false, bots: msg?.bots !== false };
+    const r: Room = {
+      code,
+      players: new Map(),
+      started: false,
+      bots: msg?.bots !== false,
+      teamSize: clampTeamSize(msg?.teamSize),
+    };
     rooms.set(code, r);
     r.players.set(socket.id, {
       id: socket.id,
       name: cleanName(msg?.name, 'Commander'),
       host: true,
+      team: 'red',
+      ready: false,
       state: null,
     });
     socket.join(code);
@@ -120,9 +142,7 @@ io.on('connection', (socket) => {
       ok: true,
       code,
       id: socket.id,
-      players: playersPayload(r).players,
-      bots: r.bots,
-      started: false,
+      ...playersPayload(r),
     });
   });
 
@@ -134,14 +154,21 @@ io.on('connection', (socket) => {
       socket.emit('mp:joined', { ok: false, error: 'SQUAD CODE NOT FOUND' });
       return;
     }
-    if (r.players.size >= MAX_PLAYERS) {
-      socket.emit('mp:joined', { ok: false, error: 'SQUAD IS FULL (MAX 4)' });
+    const cap = r.teamSize * 2;
+    if (r.players.size >= cap) {
+      socket.emit('mp:joined', { ok: false, error: `MATCH FULL (${r.teamSize}v${r.teamSize})` });
       return;
     }
+    // auto-assign the side with fewer players (re-balancing is free in lobby)
+    const reds = [...r.players.values()].filter((p) => p.team === 'red').length;
+    const blues = r.players.size - reds;
+    const team: Side = reds <= blues ? 'red' : 'blue';
     r.players.set(socket.id, {
       id: socket.id,
       name: cleanName(msg?.name, 'Operator'),
       host: false,
+      team,
+      ready: false,
       state: null,
     });
     socket.join(c);
@@ -150,13 +177,31 @@ io.on('connection', (socket) => {
       ok: true,
       code: c,
       id: socket.id,
-      players: playersPayload(r).players,
-      bots: r.bots,
-      started: r.started,
+      ...playersPayload(r),
     });
     io.to(c).emit('mp:players', playersPayload(r));
     // late join into a running operation drops straight into the fight
     if (r.started) socket.emit('mp:started');
+  });
+
+  // lobby: pick a side — free choice, uneven teams are allowed
+  socket.on('mp:team', (msg?: { team?: string }) => {
+    const r = inRoom();
+    if (!r || r.started) return;
+    const p = r.players.get(socket.id);
+    if (!p) return;
+    p.team = msg?.team === 'blue' ? 'blue' : 'red';
+    io.to(r.code).emit('mp:players', playersPayload(r));
+  });
+
+  // lobby: ready up — start requires EVERY player ready
+  socket.on('mp:ready', (msg?: { ready?: boolean }) => {
+    const r = inRoom();
+    if (!r || r.started) return;
+    const p = r.players.get(socket.id);
+    if (!p) return;
+    p.ready = !!msg?.ready;
+    io.to(r.code).emit('mp:players', playersPayload(r));
   });
 
   socket.on('mp:start', () => {
@@ -164,6 +209,13 @@ io.on('connection', (socket) => {
     if (!r) return;
     const me = r.players.get(socket.id);
     if (!me?.host) return;
+    const notReady = [...r.players.values()].filter((p) => !p.ready).length;
+    if (notReady > 0) {
+      socket.emit('mp:startError', {
+        error: `CANNOT START — ${notReady} OPERATOR${notReady === 1 ? '' : 'S'} NOT READY`,
+      });
+      return;
+    }
     r.started = true;
     socket.to(r.code).emit('mp:started');
   });
@@ -197,7 +249,7 @@ io.on('connection', (socket) => {
     if (p && s && typeof s === 'object') p.state = s as Record<string, unknown>;
   });
 
-  // host → clients: enemy snapshots / shot fx / deaths / pickups
+  // host → clients: enemy snapshots / shot fx / deaths / pickups / scores
   const hostRelay = (ev: string) => {
     socket.on(ev, (m: unknown) => {
       const r = inRoom();
@@ -209,6 +261,7 @@ io.on('connection', (socket) => {
   hostRelay('e:snap');
   hostRelay('e:shots');
   hostRelay('e:die');
+  hostRelay('e:score');
   hostRelay('pk:spawn');
   hostRelay('pk:gone');
   hostRelay('p:pkdmg');
@@ -235,15 +288,18 @@ io.on('connection', (socket) => {
     const r = inRoom();
     if (r) socket.to(r.code).emit('p:shot', m);
   });
-  socket.on('p:died', (m: { killer?: string }) => {
+
+  // a player died: kill feed + PvP team scoring (killer credited by id)
+  socket.on('p:died', (m: { killer?: string; kid?: string }) => {
     const r = inRoom();
     if (!r) return;
     const me = r.players.get(socket.id);
     if (me) {
       socket.to(r.code).emit('mp:feed', {
-        text: `${me.name} was killed by ${cleanName(m?.killer, 'hostiles')}`,
+        text: `${me.name} [${me.team.toUpperCase()}] was killed by ${cleanName(m?.killer, 'hostiles')}`,
         head: false,
       });
+      if (m?.kid) io.to(r.code).emit('mp:pkill', { kid: m.kid });
     }
   });
 });
@@ -259,4 +315,4 @@ setInterval(() => {
   }
 }, 66);
 
-console.log(`[game-server] squad relay listening on :${PORT}`);
+console.log(`[game-server] team match relay listening on :${PORT}`);

@@ -22,14 +22,18 @@ import {
   RemoteEnemy,
   RemotePlayer,
   TracerPool,
+  botNetId,
+  isBotId,
+  makeBotId,
   type BossKind,
   type CombatTarget,
   type NetEnemySnap,
   type NetShot,
   type NetPlayerState,
   type PickupKind,
+  type Team,
 } from './entities';
-import { NetClient, type NetDieMsg, type NetHitReport, type NetPkDmgMsg, type NetShotMsg } from './net';
+import { NetClient, type LobbyPlayer, type NetDieMsg, type NetHitReport, type NetPkDmgMsg, type NetShotMsg } from './net';
 import { SoundEngine } from './audio';
 
 export type GamePhase = 'menu' | 'playing' | 'paused' | 'dead';
@@ -45,7 +49,10 @@ export interface SquadMember {
   hp: number;
   kills: number;
   host: boolean;
+  team: 'red' | 'blue' | '';
 }
+
+export type TeamSide = 'red' | 'blue';
 
 export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
 
@@ -111,6 +118,11 @@ export interface HudSnapshot {
   locked: boolean; // pointer lock captured
   killedBy: string;
   fps: number;
+  // team deathmatch
+  teamMode: boolean;
+  myTeam: TeamSide;
+  teamRed: number;
+  teamBlue: number;
   // loadout / weapons
   weaponName: string;
   weaponMode: string;
@@ -155,6 +167,8 @@ const DEFAULT_FOV = 74;
 interface SpawnQueueItem {
   t: number;
   kind: EnemyKind;
+  /** Team deathmatch bot respawn side. */
+  team?: TeamSide;
 }
 
 export class Game {
@@ -188,6 +202,7 @@ export class Game {
   private stepDist = 0;
   private heartT = 0;
   private deathT = 0;
+  private regenAcc = 0;
 
   // game state
   private phase: GamePhase = 'menu';
@@ -206,7 +221,7 @@ export class Game {
   private killedBy = 'OpFor';
   private best = 0;
 
-  // multiplayer (host-authoritative co-op)
+  // multiplayer (host-authoritative team deathmatch / co-op)
   private net: NetClient | null = null;
   private netMode: 'off' | 'host' | 'client' = 'off';
   private meId = 'self';
@@ -219,6 +234,13 @@ export class Game {
   private remotePlayers = new Map<string, RemotePlayer>();
   private remoteEnemyMap = new Map<number, RemoteEnemy>();
   private respawnT = -1;
+  // team deathmatch state
+  private myTeam: TeamSide = 'red';
+  private teamSize = 2;
+  private teamScores = { red: 0, blue: 0 };
+  private killedById = '';
+  /** Delayed actions (bullet flight time), processed by the game loop. */
+  private scheduled: { t: number; fn: () => void }[] = [];
 
   // input
   private keys = new Set<string>();
@@ -404,13 +426,19 @@ export class Game {
     this.setPhase('playing');
   }
 
-  /** Join a squad operation. Called when the room host starts the match. */
-  startMultiplayer(net: NetClient, role: 'host' | 'client', bots = true) {
+  /** Join a team operation. Called when the room host starts the match. */
+  startMultiplayer(
+    net: NetClient,
+    role: 'host' | 'client',
+    opts: { bots: boolean; teamSize: number; team: TeamSide; roster: LobbyPlayer[] }
+  ) {
     this.net = net;
     this.netMode = role;
     this.meId = net.id;
     this.squadCode = net.code;
-    this.botsEnabled = bots;
+    this.botsEnabled = opts.bots;
+    this.teamSize = THREE.MathUtils.clamp(Math.round(opts.teamSize), 1, 10);
+    this.myTeam = opts.team;
     net.bindEngine({
       onPlayersState: (l) => this.onNetPlayersState(l),
       onSnap: (l) => this.onNetSnap(l),
@@ -424,20 +452,30 @@ export class Game {
       onPlayerShot: (m) => this.onNetPlayerShot(m),
       onHostLeft: () => this.onNetHostLeft(),
       onPkDmg: (m) => this.onNetPkDmg(m),
+      onPkill: (m) => this.onNetPkill(m),
+      onScore: (m) => this.onNetScore(m),
       onRestart: () => {
         if (this.phase !== 'menu') this.restart();
       },
     });
     this.sfx.init();
     this.sfx.deploy();
+    // pre-place squad operators at their team bases BEFORE resetRun so the
+    // bot fill counts every human (real positions stream in afterwards)
+    for (const r of opts.roster) {
+      if (r.id === this.meId || this.remotePlayers.has(r.id)) continue;
+      const rp = new RemotePlayer(r.id, r.name, r.host, this.teamSpawnPos(r.team));
+      rp.setTeam(r.team, this.myTeam);
+      this.remotePlayers.set(r.id, rp);
+      this.world.scene.add(rp.group);
+    }
     this.resetRun();
     this.requestLock();
     this.setPhase('playing');
-    if (bots) {
-      this.events.onCenterMsg('SQUAD DEPLOYED', `Squad ${net.code} — eliminate all hostiles`);
-    } else {
-      this.events.onCenterMsg('PvP DEPLOYMENT', `Squad ${net.code} — no AI hostiles, engage the other operators`);
-    }
+    this.events.onCenterMsg(
+      `${this.myTeam === 'red' ? 'RED' : 'BLUE'} TEAM DEPLOYED`,
+      `Squad ${net.code} — ${this.teamSize}v${this.teamSize} · eliminate the ${this.myTeam === 'red' ? 'BLUE' : 'RED'} team`
+    );
   }
 
   /** Leave the squad and fall back to the main menu. */
@@ -451,6 +489,10 @@ export class Game {
     this.squadCode = '';
     this.respawnT = -1;
     this.pendingShots.length = 0;
+    this.scheduled.length = 0;
+    this.teamScores = { red: 0, blue: 0 };
+    this.myTeam = 'red';
+    this.teamSize = 2;
     for (const rp of this.remotePlayers.values()) {
       this.world.scene.remove(rp.group);
       rp.dispose();
@@ -512,6 +554,60 @@ export class Game {
     return this.netMode === 'off' ? true : this.botsEnabled;
   }
 
+  /** True in any multiplayer match — opposing operators are valid targets. */
+  get pvpActive(): boolean {
+    return this.netMode !== 'off';
+  }
+
+  get teamMode(): boolean {
+    return this.netMode !== 'off';
+  }
+
+  /** Schedule a delayed action (bullet flight time). Cleared on restarts. */
+  private schedule(delay: number, fn: () => void) {
+    if (this.scheduled.length < 320) {
+      this.scheduled.push({ t: Math.max(0, delay), fn });
+    }
+  }
+
+  private tickScheduled(dt: number) {
+    for (let i = this.scheduled.length - 1; i >= 0; i--) {
+      const s = this.scheduled[i];
+      s.t -= dt;
+      if (s.t <= 0) {
+        this.scheduled.splice(i, 1);
+        s.fn();
+      }
+    }
+  }
+
+  /** Base spawn point of a team: RED holds the south yard, BLUE the north. */
+  private teamBase(team: TeamSide): THREE.Vector3 {
+    return team === 'red' ? new THREE.Vector3(0, 0, 96) : new THREE.Vector3(0, 0, -96);
+  }
+
+  private teamSpawnPos(team: TeamSide): THREE.Vector3 {
+    const base = this.teamBase(team);
+    const p = base.clone().add(new THREE.Vector3((Math.random() - 0.5) * 14, 0, (Math.random() - 0.5) * 10));
+    this.world.resolveCircle(p, 0.6, 1.8);
+    return p;
+  }
+
+  /** Resolve which side a combatant id fights for (scoring). */
+  private teamOfId(id: string): TeamSide | null {
+    if (id === this.meId) return this.myTeam;
+    if (isBotId(id)) {
+      const e = this.enemies.find((x) => x.netId === botNetId(id));
+      return e && (e.team === 'red' || e.team === 'blue') ? e.team : null;
+    }
+    return this.remotePlayers.get(id)?.team ?? null;
+  }
+
+  private bumpTeamScore(side: TeamSide) {
+    this.teamScores[side]++;
+    if (this.netMode === 'host') this.net?.sendScore({ red: this.teamScores.red, blue: this.teamScores.blue });
+  }
+
   /** Select the primary weapon for the next deploy (loadout screen / death screen). */
   setPrimary(id: string) {
     const spec = getSpecById(id);
@@ -526,10 +622,6 @@ export class Game {
 
   get primaryWeaponId(): string {
     return this.primaryId;
-  }
-
-  get pvpActive(): boolean {
-    return this.netMode !== 'off' && !this.botsEnabled;
   }
 
   toggleMute(): boolean {
@@ -606,6 +698,7 @@ export class Game {
     }
     this.pickups.length = 0;
     this.respawnQueue.length = 0;
+    this.scheduled.length = 0; // bullets in flight die with the round
     this.tracers.reset();
     this.impacts.reset();
   }
@@ -613,10 +706,11 @@ export class Game {
   private resetRun() {
     this.clearEntities();
 
-    // player
-    this.pos.set(0, 0, 96);
+    // player — team matches spawn at the team base (RED south / BLUE north)
+    const spawn = this.netMode !== 'off' ? this.teamSpawnPos(this.myTeam) : this.pos.clone().set(0, 0, 96);
+    this.pos.copy(spawn);
+    this.yaw = this.netMode !== 'off' && this.myTeam === 'blue' ? Math.PI : 0;
     this.vel.set(0, 0, 0);
-    this.yaw = 0;
     this.pitch = 0;
     this.hp = 100;
     this.crouching = false;
@@ -625,6 +719,7 @@ export class Game {
     this.fireHeld = false;
     this.adsHeld = false;
     this.lastDamageT = -99;
+    this.regenAcc = 0;
 
     // run state
     this.timeAlive = 0;
@@ -636,11 +731,41 @@ export class Game {
     this.pityDrop = false;
     this.pendingShots.length = 0;
     this.respawnT = -1;
+    if (this.netMode === 'off') this.teamScores = { red: 0, blue: 0 };
 
     this.weapon.equipLoadout(this.primaryId);
-    // the host (or solo player) owns the enemy simulation
-    if (this.netMode !== 'client' && this.botsActive) this.spawnInitialEnemies();
-    this.events.onCenterMsg('OPERATION SANDSTORM', 'Eliminate all hostiles. Boss inbound soon.');
+    if (this.netMode === 'off') {
+      // solo survival: classic AI waves
+      if (this.botsActive) this.spawnInitialEnemies();
+    } else if (this.netMode === 'host' && this.botsEnabled) {
+      // team deathmatch: host fills both sides with bots (uneven humans OK)
+      this.spawnTeamBots();
+    }
+    if (this.netMode === 'off') {
+      this.events.onCenterMsg('OPERATION SANDSTORM', 'Eliminate all hostiles. Boss inbound soon.');
+    }
+  }
+
+  /** Fill each side up to the match size with team bots (host only). */
+  private spawnTeamBots() {
+    const counts: Record<TeamSide, number> = { red: 0, blue: 0 };
+    if (this.net) counts[this.myTeam]++;
+    for (const rp of this.remotePlayers.values()) counts[rp.team]++;
+    for (const side of ['red', 'blue'] as TeamSide[]) {
+      const fill = Math.max(0, this.teamSize - counts[side]);
+      for (let i = 0; i < fill; i++) this.spawnTeamBot(side);
+    }
+  }
+
+  private spawnTeamBot(side: TeamSide): Enemy {
+    const r = Math.random();
+    const kind: EnemyKind = r < 0.2 ? 'heavy' : r < 0.45 ? 'sniper' : 'grunt';
+    const e = new Enemy(kind, this.teamSpawnPos(side));
+    e.netId = this.netIdSeq++;
+    e.setTeamVisual(side);
+    this.enemies.push(e);
+    this.world.scene.add(e.group);
+    return e;
   }
 
   private spawnInitialEnemies() {
@@ -743,15 +868,16 @@ export class Game {
       this.traceShot(origin, dir, muzzle, spec);
     }
 
-    // gunfire alerts nearby enemies (host / solo only — clients own no AI)
+    // gunfire alerts nearby OPPOSING combatants (host / solo only — clients own no AI)
     if (this.netMode !== 'client') {
       for (const e of this.enemies) {
-        if (e.isAlive && e.position.distanceTo(this.pos) < 42) e.alert();
+        if (e.isAlive && e.team !== this.myTeam && e.position.distanceTo(this.pos) < 42) e.alert();
       }
     }
   }
 
-  /** One hitscan trace with the weapon's damage / pierce / effect profile. */
+  /** One hitscan trace with the weapon's damage / pierce / effect profile.
+   *  Impacts are delayed by distance / muzzle velocity (realistic bullet flight). */
   private traceShot(
     origin: THREE.Vector3,
     dir: THREE.Vector3,
@@ -759,6 +885,8 @@ export class Game {
     spec: WeaponSpec
   ) {
     const MAXD = 220;
+    const vel = Math.max(90, spec.muzzleVel || 700);
+    const flight = (dist: number) => dist / vel;
     let cursor = 0;
     const pierced = new Set<Enemy>();
     const maxHits = 1 + (spec.pierce ?? 0);
@@ -776,6 +904,7 @@ export class Game {
 
       for (const e of this.enemies) {
         if (!e.isAlive || pierced.has(e)) continue;
+        if (e.team === this.myTeam) continue; // teammates are safe (team matches)
         const h = e.hitTest(rayOrigin, dir, bestDist);
         if (h) {
           bestDist = h.dist;
@@ -794,13 +923,13 @@ export class Game {
         }
       }
 
-      // PvP (bots off): remote operators are valid targets
+      // team deathmatch: opposing operators are valid targets
       if (this.pvpActive) {
         let pvpD: number | null = null;
         let pvpHead = false;
         let pvpId = '';
         for (const rp of this.remotePlayers.values()) {
-          if (!rp.alive) continue;
+          if (!rp.alive || rp.team === this.myTeam) continue;
           const base = rp.group.position;
           const ray = new THREE.Ray(rayOrigin, dir);
           const pt = new THREE.Vector3();
@@ -832,30 +961,35 @@ export class Game {
         }
         if (pvpD !== null) {
           const endPoint = rayOrigin.clone().addScaledVector(dir, pvpD);
-          this.impacts.blood(endPoint);
           const dmg = Math.round(pvpHead ? spec.damage * 1.5 : spec.damage);
-          this.sfx.hitmarker(false, pvpHead);
-          this.events.onHitmarker(pvpHead, false);
           const myName = this.net?.name || 'OPERATOR';
           const sx = +origin.x.toFixed(2);
           const sy = +origin.y.toFixed(2);
           const sz = +origin.z.toFixed(2);
-          if (this.netMode === 'host') {
-            this.net?.sendPkDmg({ tid: pvpId, d: dmg, kn: myName, sx, sy, sz });
-          } else {
-            this.net?.sendPlayerHit(pvpId, dmg, pvpHead, sx, sy, sz);
-          }
+          // blood + damage land when the round arrives
+          this.schedule(flight(pvpD), () => {
+            this.impacts.blood(endPoint);
+            this.sfx.hitmarker(false, pvpHead);
+            this.events.onHitmarker(pvpHead, false);
+            if (this.netMode === 'host') {
+              this.net?.sendPkDmg({ tid: pvpId, d: dmg, kn: myName, ki: this.meId, sx, sy, sz });
+            } else {
+              this.net?.sendPlayerHit(pvpId, dmg, pvpHead, sx, sy, sz);
+            }
+          });
           return; // no pierce through players
         }
       }
 
       const endPoint = rayOrigin.clone().addScaledVector(dir, bestDist);
-      if (hitN === 0) this.tracers.spawn(muzzle, endPoint);
+      if (hitN === 0) this.tracers.spawn(muzzle, endPoint, 'normal', vel);
 
       if (wh && bestDist === wh.dist && !hitEnemy && !hitBoss) {
-        // world impact
-        this.impacts.dust(endPoint.clone().addScaledVector(dir, -0.05));
-        this.impacts.sparks(endPoint.clone().addScaledVector(dir, -0.08));
+        // world impact — dust kicks up when the bullet arrives
+        this.schedule(flight(bestDist), () => {
+          this.impacts.dust(endPoint.clone().addScaledVector(dir, -0.05));
+          this.impacts.sparks(endPoint.clone().addScaledVector(dir, -0.08));
+        });
         if (spec.splash) splashAt ??= endPoint.clone();
         break;
       }
@@ -865,33 +999,44 @@ export class Game {
       if (hitEnemy) pierced.add(hitEnemy);
       const falloff = Math.pow(0.7, hitN); // each pierce loses 30%
       const dmg = Math.round((hitHead ? spec.damage * spec.headMult : spec.damage) * falloff);
-      this.impacts.blood(endPoint);
+      const fx = spec.effect === 'none' ? undefined : spec.effect;
+      const ex = +endPoint.x.toFixed(2);
+      const ey = +endPoint.y.toFixed(2);
+      const ez = +endPoint.z.toFixed(2);
       if (spec.splash) splashAt ??= endPoint.clone();
 
       if (this.netMode === 'client') {
-        // authority lives on the host — report the hit and show feedback
+        // authority lives on the host — report the hit (host honors flight time)
         const id = hitEnemy ? hitEnemy.netId : this.boss?.netId ?? 0;
-        this.net?.sendHit(
-          id, dmg, hitHead, !hitEnemy,
-          spec.effect === 'none' ? undefined : spec.effect,
-          +endPoint.x.toFixed(2), +endPoint.y.toFixed(2), +endPoint.z.toFixed(2)
-        );
-        this.sfx.hitmarker(false, hitHead);
-        this.events.onHitmarker(hitHead, false);
+        this.schedule(flight(bestDist), () => {
+          this.sfx.hitmarker(false, hitHead);
+          this.events.onHitmarker(hitHead, false);
+          this.net?.sendHit(
+            id, dmg, hitHead, !hitEnemy,
+            fx, ex, ey, ez,
+            +origin.x.toFixed(2), +origin.y.toFixed(2), +origin.z.toFixed(2), vel
+          );
+        });
       } else {
-        let killed = false;
-        if (hitEnemy) {
-          killed = hitEnemy.takeDamage(dmg, hitHead);
-          if (spec.burn) this.igniteEnemy(hitEnemy, spec.burn.dps, spec.burn.dur);
-        } else if (this.boss) {
-          killed = this.boss.takeDamage(dmg, hitHead);
-        }
-        this.sfx.hitmarker(killed, hitHead);
-        this.events.onHitmarker(hitHead, killed);
-        if (killed) {
-          if (hitEnemy) this.onEnemyKilled(hitEnemy, hitHead);
-          else if (hitBoss) this.onBossKilled();
-        }
+        const target = hitEnemy;
+        const wasBoss = hitBoss;
+        const head = hitHead;
+        this.schedule(flight(bestDist), () => {
+          if (target) this.impacts.blood(endPoint);
+          let killed = false;
+          if (target) {
+            killed = target.takeDamage(dmg, head);
+            if (spec.burn) this.igniteEnemy(target, spec.burn.dps, spec.burn.dur);
+          } else if (wasBoss && this.boss) {
+            killed = this.boss.takeDamage(dmg, head);
+          }
+          this.sfx.hitmarker(killed, head);
+          this.events.onHitmarker(head, killed);
+          if (killed) {
+            if (target) this.onEnemyKilled(target, head);
+            else if (wasBoss) this.onBossKilled();
+          }
+        });
       }
 
       if (!spec.pierce) break; // normal rounds stop at the first target
@@ -901,10 +1046,15 @@ export class Game {
     // explosive splash applies once per trigger pull
     if (spec.splash && splashAt) {
       if (this.netMode === 'client') {
-        // the host applies splash from the reported impact point
-        void splashAt;
+        // local visuals only — the host applies damage from the impact report
+        this.schedule(flight(splashAt.distanceTo(origin)), () => {
+          this.impacts.blast(splashAt!);
+          this.sfx.explosion(splashAt!.distanceTo(this.pos));
+        });
       } else {
-        this.explodeAt(splashAt, spec.splash.dmg, spec.splash.radius);
+        this.schedule(flight(splashAt.distanceTo(origin)), () => {
+          this.explodeAt(splashAt!, spec.splash!.dmg, spec.splash!.radius);
+        });
       }
     }
   }
@@ -915,7 +1065,7 @@ export class Game {
     this.sfx.explosion(at.distanceTo(this.pos));
     if (this.netMode === 'client') return;
     for (const e of this.enemies) {
-      if (!e.isAlive) continue;
+      if (!e.isAlive || e.team === this.myTeam) continue;
       const d = e.position.clone().setY(1).distanceTo(at);
       if (d > radius) continue;
       const f = 1 - (d / radius) * 0.7;
@@ -928,6 +1078,22 @@ export class Game {
         const f = 1 - (d / radius) * 0.7;
         const killed = this.boss.takeDamage(Math.round(dmg * f), false);
         if (killed) this.onBossKilled();
+      }
+    }
+    // grenades also catch opposing operators in the blast (host relays)
+    if (this.pvpActive) {
+      for (const rp of this.remotePlayers.values()) {
+        if (!rp.alive || rp.team === this.myTeam) continue;
+        const d = rp.group.position.clone().setY(1).distanceTo(at);
+        if (d > radius) continue;
+        const f = 1 - (d / radius) * 0.7;
+        this.net?.sendPkDmg({
+          tid: rp.id,
+          d: Math.round(dmg * f),
+          kn: this.net?.name || 'OPERATOR',
+          ki: this.meId,
+          sx: +at.x.toFixed(2), sy: +at.y.toFixed(2), sz: +at.z.toFixed(2),
+        });
       }
     }
   }
@@ -986,7 +1152,7 @@ export class Game {
     };
 
     for (const e of this.enemies) {
-      if (!e.isAlive) continue;
+      if (!e.isAlive || e.team === this.myTeam) continue;
       consider(e.position.clone().setY(1.1), 'enemy', e);
     }
     if (this.boss && this.boss.isAlive) {
@@ -994,7 +1160,7 @@ export class Game {
     }
     if (this.pvpActive) {
       for (const rp of this.remotePlayers.values()) {
-        if (!rp.alive) continue;
+        if (!rp.alive || rp.team === this.myTeam) continue;
         consider(rp.group.position.clone().setY(1.1), 'player', undefined, rp.id);
       }
     }
@@ -1007,7 +1173,7 @@ export class Game {
     if (hit.kind === 'player' && hit.id) {
       const myName = this.net?.name || 'OPERATOR';
       if (this.netMode === 'host') {
-        this.net?.sendPkDmg({ tid: hit.id, d: dmg, kn: myName, sx: +origin.x.toFixed(2), sy: +origin.y.toFixed(2), sz: +origin.z.toFixed(2) });
+        this.net?.sendPkDmg({ tid: hit.id, d: dmg, kn: myName, ki: this.meId, sx: +origin.x.toFixed(2), sy: +origin.y.toFixed(2), sz: +origin.z.toFixed(2) });
       } else {
         this.net?.sendPlayerHit(hit.id, dmg, false, +origin.x.toFixed(2), +origin.y.toFixed(2), +origin.z.toFixed(2));
       }
@@ -1071,10 +1237,17 @@ export class Game {
         this.killsSinceDrop = 0;
       }
 
-      // respawn — but NOT always (55% chance)
-      const aliveCount = this.enemies.filter((x) => x.isAlive).length;
-      if (Math.random() < 0.55 && aliveCount - 1 + this.respawnQueue.length < this.enemyCap) {
-        this.respawnQueue.push({ t: 4 + Math.random() * 4, kind: this.pickKind() });
+      if (this.netMode !== 'off' && (e.team === 'red' || e.team === 'blue')) {
+        // team deathmatch: team score + the bot redeploys after 5s
+        const killerTeam = this.teamOfId(kid);
+        if (killerTeam) this.bumpTeamScore(killerTeam);
+        this.respawnQueue.push({ t: 5, kind: e.kind, team: e.team });
+      } else if (this.netMode === 'off') {
+        // solo survival respawn — but NOT always (55% chance)
+        const aliveCount = this.enemies.filter((x) => x.isAlive).length;
+        if (Math.random() < 0.55 && aliveCount - 1 + this.respawnQueue.length < this.enemyCap) {
+          this.respawnQueue.push({ t: 4 + Math.random() * 4, kind: this.pickKind() });
+        }
       }
     }
   }
@@ -1154,7 +1327,7 @@ export class Game {
 
   // ------------------------------------------------------------ player logic
 
-  private applyDamage(dmg: number, fromPos: THREE.Vector3, killer: string) {
+  private applyDamage(dmg: number, fromPos: THREE.Vector3, killer: string, killerId = '') {
     if (this.phase !== 'playing' || this.hp <= 0) return;
     this.hp -= dmg;
     this.lastDamageT = this.time;
@@ -1169,6 +1342,7 @@ export class Game {
     if (this.hp <= 0) {
       this.hp = 0;
       this.killedBy = killer;
+      this.killedById = killerId;
       this.die();
     }
   }
@@ -1207,8 +1381,8 @@ export class Game {
       // 5s window to swap the loadout before auto-redeploy
       this.respawnT = 5;
     } else {
-      // co-op: auto redeploy, the operation continues
-      this.net?.sendDied(this.killedBy);
+      // team match: auto redeploy, the operation continues
+      this.net?.sendDied(this.killedBy, this.killedById);
       this.respawnT = 5;
     }
   }
@@ -1224,9 +1398,12 @@ export class Game {
   private mpRespawn() {
     this.respawnT = -1;
     this.hp = 100;
-    this.pos.set(0, 0, 96);
+    this.pos.copy(this.teamSpawnPos(this.myTeam));
+    this.yaw = this.myTeam === 'blue' ? Math.PI : 0;
+    this.pitch = 0;
     this.vel.set(0, 0, 0);
     this.lastDamageT = -99;
+    this.regenAcc = 0;
     this.weapon.reset(false);
     this.net?.sendRespawn(this.pos.x, this.pos.z);
     this.setPhase('playing');
@@ -1236,19 +1413,41 @@ export class Game {
 
   // ------------------------------------------------- multiplayer internals
 
-  /** Route AI damage to the right combatant. */
-  private damageTarget(id: string, dmg: number, fromPos: THREE.Vector3, killer: string) {
+  /** Route AI/bot damage to the right combatant (players, operators, bots). */
+  private damageTarget(id: string, dmg: number, fromPos: THREE.Vector3, killer: string, killerId = '') {
     if (id === this.meId) {
-      this.applyDamage(dmg, fromPos, killer);
+      this.applyDamage(dmg, fromPos, killer, killerId);
+      return;
     }
-    // damage to squad mates travels via the shots relay (host) — their own
-    // client applies it on arrival. Clients never run AI so no other case.
+    if (isBotId(id)) {
+      // bot-vs-bot combat (host/solo authority)
+      if (this.netMode === 'client') return;
+      const e = this.enemies.find((x) => x.netId === botNetId(id) && x.isAlive);
+      if (e) {
+        const killed = e.takeDamage(dmg, false);
+        if (killed) this.onEnemyKilled(e, false, killerId || this.meId, killer);
+      }
+      return;
+    }
+    // remote operator — host relays the validated damage to the victim
+    if (this.netMode === 'host') {
+      this.net?.sendPkDmg({
+        tid: id,
+        d: dmg,
+        kn: killer,
+        ki: killerId,
+        sx: +fromPos.x.toFixed(2),
+        sy: +fromPos.y.toFixed(2),
+        sz: +fromPos.z.toFixed(2),
+      });
+    }
   }
 
   private buildTargets(): CombatTarget[] {
+    const myTeam: Team = this.netMode !== 'off' ? this.myTeam : 'red';
     const chest = new THREE.Vector3(this.pos.x, this.pos.y + this.eyeH - 0.25, this.pos.z);
     const targets: CombatTarget[] = [
-      { id: this.meId, name: 'YOU', pos: chest, alive: this.hp > 0 },
+      { id: this.meId, name: 'YOU', pos: chest, alive: this.hp > 0, team: myTeam },
     ];
     for (const rp of this.remotePlayers.values()) {
       if (!rp.alive) continue;
@@ -1257,7 +1456,22 @@ export class Game {
         name: rp.name,
         pos: rp.group.position.clone().setY(rp.group.position.y + 1.2),
         alive: true,
+        team: rp.team,
       });
+    }
+    // team bots also fight (and can be fought) — host/solo authority only
+    if (this.netMode !== 'client') {
+      for (const e of this.enemies) {
+        if (!e.isAlive) continue;
+        if (e.team !== 'red' && e.team !== 'blue') continue;
+        targets.push({
+          id: makeBotId(e.netId),
+          name: e.kindName(),
+          pos: e.position.clone().setY(1.2),
+          alive: true,
+          team: e.team,
+        });
+      }
     }
     return targets;
   }
@@ -1272,6 +1486,7 @@ export class Game {
       hp: Math.round(Math.max(0, this.hp)),
       alive: this.hp > 0,
       kills: this.kills,
+      team: this.myTeam,
     });
   }
 
@@ -1286,6 +1501,7 @@ export class Game {
       ry: +e.group.rotation.y.toFixed(3),
       st: e.aiState(),
       hp: Math.max(0, Math.round(e.hp)),
+      tm: e.team === 'red' ? 'r' : e.team === 'blue' ? 'b' : undefined,
     }));
     if (this.boss) {
       list.push({
@@ -1323,7 +1539,7 @@ export class Game {
         this.world.scene.add(rp.group);
       }
       rp.applyState(s);
-      rp.setHostile(this.pvpActive);
+      rp.setTeam(s.team ?? 'red', this.myTeam);
     }
     for (const [id, rp] of this.remotePlayers) {
       if (!seen.has(id)) {
@@ -1390,14 +1606,18 @@ export class Game {
       if (!s) continue;
       const from = new THREE.Vector3(s.x, s.y, s.z);
       const to = new THREE.Vector3(s.tx, s.ty, s.tz);
-      this.tracers.spawn(from, to, s.sn);
+      this.tracers.spawn(from, to, s.sn, s.v || 700);
       this.muzzles.flash(from, 18);
       const dist = from.distanceTo(this.pos);
       this.sfx.enemyShot(dist, s.sn === 'sniper');
       if (s.t === this.meId) {
         const ang = (Math.atan2(this.pos.x - from.x, this.pos.z - from.z) * 180) / Math.PI;
         this.events.onFirePing(ang, s.sn === 'sniper');
-        this.applyDamage(s.d, from.clone(), s.k);
+        // the round is in flight — damage lands after distance / velocity
+        const delay = dist / Math.max(120, s.v || 700);
+        this.schedule(delay, () => {
+          if (this.phase === 'playing') this.applyDamage(s.d, from.clone(), s.k);
+        });
       }
     }
   }
@@ -1472,43 +1692,56 @@ export class Game {
 
   private onNetHitReport(m: NetHitReport) {
     if (this.netMode !== 'host') return;
-    // PvP: the target is another player, not an AI hostile
+    // team deathmatch: the target is another operator, not an AI hostile
     if (m.tid) {
-      if (m.tid === this.meId) {
-        this.applyDamage(
-          m.d,
-          new THREE.Vector3(m.sx ?? this.pos.x, m.sy ?? 1.6, m.sz ?? this.pos.z),
-          m.byName || 'OpFor'
-        );
-      } else {
-        this.net?.sendPkDmg({
-          tid: m.tid,
-          d: m.d,
-          kn: m.byName || 'OpFor',
-          sx: m.sx ?? 0,
-          sy: m.sy ?? 1.6,
-          sz: m.sz ?? 0,
-        });
-      }
+      const from = new THREE.Vector3(m.sx ?? this.pos.x, m.sy ?? 1.6, m.sz ?? this.pos.z);
+      const delay = m.ox !== undefined && m.v ? from.distanceTo(this.pos) / Math.max(120, m.v) : 0;
+      this.schedule(delay, () => {
+        if (m.tid === this.meId) {
+          this.applyDamage(m.d, from, m.byName || 'OpFor', m.by);
+        } else {
+          this.net?.sendPkDmg({
+            tid: m.tid!,
+            d: m.d,
+            kn: m.byName || 'OpFor',
+            ki: m.by,
+            sx: m.sx ?? 0,
+            sy: m.sy ?? 1.6,
+            sz: m.sz ?? 0,
+          });
+        }
+      });
       return;
     }
     const e = this.enemies.find((x) => x.netId === m.i && x.isAlive);
     if (e) {
-      const killed = e.takeDamage(m.d, m.h);
-      // weapon effects travel with the report so clients get burn/splash too
-      if (m.fx === 'burn') this.igniteEnemy(e, 9, 3);
-      if (m.fx === 'explosive' && m.ix !== undefined) {
-        this.explodeAt(new THREE.Vector3(m.ix, m.iy ?? 1, m.iz ?? 1), 55, 3.4);
-      }
-      if (killed) this.onEnemyKilled(e, m.h, m.by, m.byName);
+      // honor bullet flight time reported by the shooter
+      const dist = m.ox !== undefined
+        ? Math.hypot(m.ox - e.position.x, (m.oy ?? 1.5) - 1.2, (m.oz ?? 0) - e.position.z)
+        : 0;
+      const delay = m.ox !== undefined && m.v ? dist / Math.max(120, m.v) : 0;
+      this.schedule(delay, () => {
+        const tgt = this.enemies.find((x) => x.netId === m.i && x.isAlive);
+        if (tgt) {
+          const killed = tgt.takeDamage(m.d, m.h);
+          if (m.fx === 'burn') this.igniteEnemy(tgt, 9, 3);
+          if (killed) this.onEnemyKilled(tgt, m.h, m.by, m.byName);
+        }
+        if (m.fx === 'explosive' && m.ix !== undefined) {
+          this.explodeAt(new THREE.Vector3(m.ix, m.iy ?? 1, m.iz ?? 1), 55, 3.4);
+        }
+      });
       return;
     }
     if (this.boss && this.boss.isAlive && this.boss.netId === m.i) {
-      const killed = this.boss.takeDamage(m.d, m.h);
-      if (m.fx === 'explosive' && m.ix !== undefined) {
-        this.explodeAt(new THREE.Vector3(m.ix, m.iy ?? 1, m.iz ?? 1), 55, 3.4);
-      }
-      if (killed) this.onBossKilled(m.by, m.byName);
+      this.schedule(0.02, () => {
+        if (!this.boss || !this.boss.isAlive) return;
+        const killed = this.boss.takeDamage(m.d, m.h);
+        if (m.fx === 'explosive' && m.ix !== undefined) {
+          this.explodeAt(new THREE.Vector3(m.ix, m.iy ?? 1, m.iz ?? 1), 55, 3.4);
+        }
+        if (killed) this.onBossKilled(m.by, m.byName);
+      });
     }
   }
 
@@ -1526,10 +1759,23 @@ export class Game {
     if (d < 70) this.sfx.enemyShot(d, false);
   }
 
+  /** Host: a player-vs-player kill happened — credit the killer's team. */
+  private onNetPkill(m: { kid?: string }) {
+    if (this.netMode !== 'host' || !m?.kid) return;
+    const team = this.teamOfId(m.kid);
+    if (team) this.bumpTeamScore(team);
+  }
+
+  /** Clients: the host rebroadcast the authoritative team score. */
+  private onNetScore(m: { red: number; blue: number }) {
+    if (this.netMode !== 'client') return;
+    this.teamScores = { red: m.red | 0, blue: m.blue | 0 };
+  }
+
   /** PvP damage validated by the host, applied by the victim's own client. */
   private onNetPkDmg(m: NetPkDmgMsg) {
     if (this.netMode !== 'client' || m.tid !== this.meId) return;
-    this.applyDamage(m.d, new THREE.Vector3(m.sx, m.sy, m.sz), m.kn || 'OpFor');
+    this.applyDamage(m.d, new THREE.Vector3(m.sx, m.sy, m.sz), m.kn || 'OpFor', m.ki || '');
   }
 
   private onNetHostLeft() {
@@ -1625,9 +1871,9 @@ export class Game {
       }
     }
 
-    // health regen (CoD style)
+    // health regen — exactly 1 HP per second after a short grace period
     if (this.time - this.lastDamageT > 4.5 && this.hp < 100) {
-      this.hp = Math.min(100, this.hp + 24 * dt);
+      this.hp = Math.min(100, this.hp + 1 * dt);
     }
     if (this.hp < 35) {
       this.heartT -= dt;
@@ -1711,6 +1957,7 @@ export class Game {
     }
 
     if (simActive) {
+      this.tickScheduled(dt);
       const targets = this.buildTargets();
       const ctx: CombatCtx = {
         targets,
@@ -1718,10 +1965,12 @@ export class Game {
         playerAlive: this.hp > 0,
         world: this.world,
         sfx: this.sfx,
-        spawnTracer: (from, to, variant) => this.tracers.spawn(from, to, variant),
+        spawnTracer: (from, to, variant, speed) => this.tracers.spawn(from, to, variant, speed),
         muzzleFlash: (p) => this.muzzles.flash(p, 22),
-        damageTarget: (id, dmg, fromPos, killer) => this.damageTarget(id, dmg, fromPos, killer),
+        damageTarget: (id, dmg, fromPos, killer, killerId) =>
+          this.damageTarget(id, dmg, fromPos, killer, killerId),
         firePing: (ang, big) => this.events.onFirePing(ang, big),
+        schedule: (delay, fn) => this.schedule(delay, fn),
         recordShot:
           this.netMode === 'host' ? (s) => this.pendingShots.push(s) : undefined,
         time: this.time,
@@ -1794,21 +2043,26 @@ export class Game {
         }
       }
 
-      // host/solo own the wave logic (PvP rooms with bots off skip it)
-      if (this.netMode !== 'client' && this.botsActive) {
-        // respawn queue
+      // host/solo own the wave logic
+      if (this.netMode !== 'client') {
+        // respawn queue — team bots redeploy to keep the match size constant;
+        // solo respawns are occasional (55%)
         for (let i = this.respawnQueue.length - 1; i >= 0; i--) {
           const q = this.respawnQueue[i];
           q.t -= dt;
           if (q.t <= 0) {
             this.respawnQueue.splice(i, 1);
-            const alive = this.enemies.filter((x) => x.isAlive).length;
-            if (alive < this.enemyCap) this.spawnEnemy(q.kind);
+            if (q.team && this.netMode === 'host') {
+              this.spawnTeamBot(q.team);
+            } else if (!q.team && this.netMode === 'off') {
+              const alive = this.enemies.filter((x) => x.isAlive).length;
+              if (alive < this.enemyCap) this.spawnEnemy(q.kind);
+            }
           }
         }
 
-        // boss scheduling
-        if (!this.boss) {
+        // boss scheduling — solo survival only
+        if (this.netMode === 'off' && this.botsActive && !this.boss) {
           this.bossTimer -= dt;
           if (this.bossTimer <= 5 && !this.bossBanner) {
             this.bossBanner = true;
@@ -1862,7 +2116,9 @@ export class Game {
     for (const e of this.enemies) {
       if (!e.isAlive) continue;
       if (Math.abs(e.position.x - this.pos.x) > 52 || Math.abs(e.position.z - this.pos.z) > 52) continue;
-      radar.push({ dx: e.position.x - this.pos.x, dz: e.position.z - this.pos.z, kind: e.kind });
+      // friendly team bots read as allies, hostiles keep their kind color
+      const friendly = (e.team === 'red' || e.team === 'blue') && e.team === this.myTeam;
+      radar.push({ dx: e.position.x - this.pos.x, dz: e.position.z - this.pos.z, kind: friendly ? 'ally' : e.kind });
     }
     if (this.boss && this.boss.isAlive) {
       radar.push({ dx: this.boss.position.x - this.pos.x, dz: this.boss.position.z - this.pos.z, kind: 'boss' });
@@ -1881,10 +2137,16 @@ export class Game {
     }
 
     const squad: SquadMember[] = [
-      { name: 'YOU', hp: Math.round(Math.max(0, this.hp)), kills: this.kills, host: this.netMode === 'host' },
+      {
+        name: 'YOU',
+        hp: Math.round(Math.max(0, this.hp)),
+        kills: this.kills,
+        host: this.netMode === 'host',
+        team: this.netMode !== 'off' ? this.myTeam : '',
+      },
     ];
     for (const rp of this.remotePlayers.values()) {
-      squad.push({ name: rp.name, hp: Math.round(rp.hp), kills: rp.kills, host: rp.isHost });
+      squad.push({ name: rp.name, hp: Math.round(rp.hp), kills: rp.kills, host: rp.isHost, team: rp.team });
     }
 
     const yawDeg = ((-this.yaw * 180) / Math.PI % 360 + 360) % 360;
@@ -1922,6 +2184,10 @@ export class Game {
       locked: this.isLocked(),
       killedBy: this.killedBy,
       fps: Math.round(this.fpsSmooth),
+      teamMode: this.netMode !== 'off',
+      myTeam: this.myTeam,
+      teamRed: this.teamScores.red,
+      teamBlue: this.teamScores.blue,
       weaponName: spec.name,
       weaponMode: spec.melee ? 'MELEE' : spec.mode.toUpperCase(),
       weaponCaliber: spec.caliber,

@@ -18,9 +18,10 @@ import {
   type HudSnapshot,
   type QualityPreset,
   type RadarDot,
+  type TeamSide,
 } from '@/game/engine';
 import { WEAPON_SPECS, type WeaponSpec } from '@/game/weapon';
-import { NetClient, type LobbyPlayer } from '@/game/net';
+import { NetClient, type LobbyPlayer, type TeamSize } from '@/game/net';
 
 interface FeedItem {
   id: number;
@@ -465,6 +466,8 @@ export default function GameShell() {
   const [copied, setCopied] = useState(false);
   const [bots, setBots] = useState(true);
   const botsRef = useRef(true);
+  const [teamSize, setTeamSize] = useState<TeamSize>(2);
+  const teamSizeRef = useRef<TeamSize>(2);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -587,6 +590,11 @@ export default function GameShell() {
     setBots(b);
   }, []);
 
+  const applyTeamSize = useCallback((n: TeamSize) => {
+    teamSizeRef.current = n;
+    setTeamSize(n);
+  }, []);
+
   const pickLoadout = useCallback((id: string) => {
     setLoadoutId(id);
     try {
@@ -622,10 +630,29 @@ export default function GameShell() {
 
   // ------------------------------------------------------- multiplayer UI
 
+  // live refs + derived lobby values (used by net callbacks and the lobby UI)
+  const lobbyPlayersRef = useRef<LobbyPlayer[]>([]);
+  useEffect(() => {
+    lobbyPlayersRef.current = lobbyPlayers;
+  }, [lobbyPlayers]);
+  const me: LobbyPlayer | null =
+    lobbyPlayers.find((p) => p.id === netRef.current?.id) ?? null;
+  const meTeam: TeamSide = me?.team ?? 'red';
+  const iAmReady = !!me?.ready;
+  // the host may start only when EVERY operator in the room is ready
+  const allReady = lobbyPlayers.length > 0 && lobbyPlayers.every((p) => p.ready);
+  const notReadyCount = lobbyPlayers.filter((p) => !p.ready).length;
+  const redPlayers = lobbyPlayers.filter((p) => p.team === 'red');
+  const bluePlayers = lobbyPlayers.filter((p) => p.team === 'blue');
+  const roomCapacity = teamSize * 2;
+
   const attachNetHandlers = useCallback(
     (net: NetClient) => {
-      net.onLobby = (players, botsFlag) => {
-        if (mountedRef.current) setLobbyPlayers(players);
+      net.onLobby = (players, botsFlag, ts) => {
+        if (mountedRef.current) {
+          setLobbyPlayers(players);
+          if (typeof ts === 'number') applyTeamSize(Math.min(10, Math.max(1, ts)) as TeamSize);
+        }
         if (typeof botsFlag === 'boolean') applyBots(botsFlag);
       };
       net.onBots = (b) => {
@@ -638,7 +665,18 @@ export default function GameShell() {
       net.onStart = () => {
         const g = gameRef.current;
         const n = netRef.current;
-        if (g && n) g.startMultiplayer(n, isHostRef.current ? 'host' : 'client', botsRef.current);
+        if (g && n) {
+          const roster = lobbyPlayersRef.current;
+          g.startMultiplayer(n, isHostRef.current ? 'host' : 'client', {
+            bots: botsRef.current,
+            teamSize: teamSizeRef.current,
+            team: roster.find((p) => p.id === n.id)?.team ?? 'red',
+            roster,
+          });
+        }
+      };
+      net.onStartError = (error) => {
+        if (mountedRef.current) setMpError(error);
       };
       net.onDisbanded = () => {
         if (!mountedRef.current) return;
@@ -648,7 +686,7 @@ export default function GameShell() {
         setRoomCode('');
       };
     },
-    [applyBots]
+    [applyBots, applyTeamSize]
   );
 
   const handleCreateSquad = useCallback(async () => {
@@ -665,7 +703,7 @@ export default function GameShell() {
     attachNetHandlers(net);
     try {
       await net.waitReady();
-      const ack = await net.create(name, botsRef.current);
+      const ack = await net.create(name, botsRef.current, teamSizeRef.current);
       if (!ack.ok) {
         setMpError(ack.error ?? 'FAILED TO CREATE SQUAD');
         net.disconnect();
@@ -676,6 +714,9 @@ export default function GameShell() {
       setIsHost(true);
       setRoomCode(ack.code ?? '');
       setLobbyPlayers(ack.players ?? []);
+      if (typeof ack.teamSize === 'number') {
+        applyTeamSize(Math.min(10, Math.max(1, Math.round(ack.teamSize))) as TeamSize);
+      }
       if (typeof ack.bots === 'boolean') applyBots(ack.bots);
       (window as unknown as { __net?: NetClient }).__net = net;
       setScreen('lobby');
@@ -686,7 +727,7 @@ export default function GameShell() {
     } finally {
       setMpBusy(false);
     }
-  }, [callsign, attachNetHandlers, mpBusy, applyBots]);
+  }, [callsign, attachNetHandlers, mpBusy, applyBots, applyTeamSize]);
 
   const handleJoinSquad = useCallback(async () => {
     if (mpBusy) return;
@@ -718,6 +759,9 @@ export default function GameShell() {
       setIsHost(false);
       setRoomCode(ack.code ?? code);
       setLobbyPlayers(ack.players ?? []);
+      if (typeof ack.teamSize === 'number') {
+        applyTeamSize(Math.min(10, Math.max(1, Math.round(ack.teamSize))) as TeamSize);
+      }
       if (typeof ack.bots === 'boolean') applyBots(ack.bots);
       (window as unknown as { __net?: NetClient }).__net = net;
       setScreen('lobby');
@@ -728,12 +772,21 @@ export default function GameShell() {
     } finally {
       setMpBusy(false);
     }
-  }, [callsign, joinCode, attachNetHandlers, mpBusy, applyBots]);
+  }, [callsign, joinCode, attachNetHandlers, mpBusy, applyBots, applyTeamSize]);
 
   const handleLobbyDeploy = useCallback(() => {
-    // host starts; the server relays mp:started to every other squad member
+    // server double-checks: start only fires when every operator is ready
     netRef.current?.start();
   }, []);
+
+  const handleTeamSwitch = useCallback((team: TeamSide) => {
+    if (me?.team === team) return;
+    netRef.current?.setTeam(team);
+  }, [me]);
+
+  const handleToggleReady = useCallback(() => {
+    netRef.current?.setReady(!iAmReady);
+  }, [iAmReady]);
 
   const handleLeaveSquad = useCallback(() => {
     netRef.current?.disconnect();
@@ -797,6 +850,22 @@ export default function GameShell() {
           {/* compass */}
           <div className="absolute left-1/2 top-3 -translate-x-1/2">
             <Compass hud={hud} pips={pips} />
+            {hud.teamMode && (
+              <div className="mx-auto mt-1.5 flex w-[300px] max-w-[70vw] items-center justify-center gap-3 rounded-sm border border-white/10 bg-black/45 px-4 py-1.5 backdrop-blur-[2px]">
+                <span className={`text-sm font-black tabular-nums ${hud.myTeam === 'red' ? 'text-red-300' : 'text-white/70'}`}>
+                  {hud.teamRed}
+                </span>
+                <span className="text-[10px] font-bold tracking-[0.3em] text-red-400/90">RED</span>
+                <span className="text-[10px] tracking-[0.2em] text-white/35">VS</span>
+                <span className="text-[10px] font-bold tracking-[0.3em] text-sky-300/90">BLUE</span>
+                <span className={`text-sm font-black tabular-nums ${hud.myTeam === 'blue' ? 'text-sky-200' : 'text-white/70'}`}>
+                  {hud.teamBlue}
+                </span>
+                <span className="ml-2 border-l border-white/15 pl-2 text-[9px] tracking-[0.2em] text-white/45">
+                  YOU: {hud.myTeam.toUpperCase()}
+                </span>
+              </div>
+            )}
             {hud.bossActive && (
               <div className="mx-auto mt-1 w-[340px] max-w-[70vw]">
                 <div className="mb-0.5 flex items-center justify-between text-[10px] tracking-[0.25em] text-red-300">
@@ -834,13 +903,19 @@ export default function GameShell() {
 
             {hud.mpMode && hud.squad.length > 1 && (
               <div className="w-[190px] rounded-sm border border-white/10 bg-black/40 px-3 py-2 backdrop-blur-[2px]">
-                <div className="mb-1 text-[10px] tracking-[0.3em] text-emerald-300/80">SQUAD</div>
+                <div className="mb-1 text-[10px] tracking-[0.3em] text-emerald-300/80">OPERATORS</div>
                 {hud.squad.map((m, i) => (
                   <div key={`${m.name}-${i}`} className="mb-1.5 last:mb-0">
                     <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-white/85">
+                      <span className="truncate text-white/85">
                         {m.host ? <span className="mr-1 text-amber-300">★</span> : null}
-                        {m.name}
+                        <span
+                          className={
+                            m.team === 'red' ? 'text-red-300' : m.team === 'blue' ? 'text-sky-300' : 'text-white/85'
+                          }
+                        >
+                          {m.name}
+                        </span>
                       </span>
                       <span className="text-white/50">{m.kills}K</span>
                     </div>
@@ -1014,9 +1089,9 @@ export default function GameShell() {
               OPERATION <span className="text-amber-300">SANDSTORM</span>
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-white/70">
-              Open-world desert survival. Permanent daylight. Every hostile patrols, hunts and
-              fires back. Random ammo drops from kills. Bosses escalate the fight, and every death
-              introduces a new enemy variant. Hold the zone solo or deploy as a squad.
+              Open-world desert combat. Permanent daylight. Enemies take cover, peek out to fire
+              and bullets fly with real travel time. Slow 1 HP/s regen — medkits matter. Go solo
+              against AI waves, or squad up: RED vs BLUE team deathmatch from 1v1 to 10v10.
             </p>
 
             <div className="mt-5 grid grid-cols-2 gap-x-6 gap-y-1.5 rounded-md border border-white/10 bg-white/[0.04] p-4 text-[12px]">
@@ -1031,42 +1106,45 @@ export default function GameShell() {
               <span className="text-white/50">PAUSE / MUTE</span><span className="font-bold">ESC / M</span>
             </div>
 
-            <div className="mt-6 flex items-center justify-between gap-3">
-              <div className="text-xs text-white/50">
-                BEST SCORE <span className="ml-1 text-base font-bold text-white">{best.toLocaleString()}</span>
+            {/* action bar — stacked rows so buttons never overlap the score */}
+            <div className="mt-6 rounded-md border border-white/10 bg-white/[0.03] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-white/50">
+                  BEST SCORE <span className="ml-1 text-base font-bold text-white">{best.toLocaleString()}</span>
+                </div>
+                <div className="text-[10px] tracking-widest text-white/35">
+                  DESKTOP + MOUSE REQUIRED · CLICK DEPLOY TO LOCK CURSOR
+                </div>
               </div>
-              <div className="flex gap-3">
+              <div className="mt-3 grid grid-cols-2 gap-3">
                 <Button
                   onClick={() => setSettingsOpen(true)}
                   variant="outline"
-                  className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent px-5 text-sm font-bold tracking-[0.2em] text-white hover:bg-white/10"
+                  className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent px-3 text-sm font-bold tracking-[0.2em] text-white hover:bg-white/10"
                 >
                   SETTINGS
                 </Button>
                 <Button
                   onClick={() => setScreen('loadout')}
                   variant="outline"
-                  className="h-12 min-h-[44px] cursor-pointer border-amber-400/40 bg-transparent px-5 text-sm font-bold tracking-[0.2em] text-amber-300 hover:bg-amber-400/10"
+                  className="h-12 min-h-[44px] cursor-pointer border-amber-400/40 bg-transparent px-3 text-sm font-bold tracking-[0.2em] text-amber-300 hover:bg-amber-400/10"
                 >
                   LOADOUT
                 </Button>
                 <Button
                   onClick={() => setScreen('mp')}
                   variant="outline"
-                  className="h-12 min-h-[44px] cursor-pointer border-emerald-400/40 bg-transparent px-6 text-sm font-bold tracking-[0.2em] text-emerald-300 hover:bg-emerald-400/10"
+                  className="h-12 min-h-[44px] cursor-pointer border-emerald-400/40 bg-transparent px-3 text-sm font-bold tracking-[0.15em] text-emerald-300 hover:bg-emerald-400/10"
                 >
                   MULTIPLAYER
                 </Button>
                 <Button
                   onClick={handleDeploy}
-                  className="h-12 min-h-[44px] cursor-pointer bg-amber-400 px-8 text-base font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+                  className="h-12 min-h-[44px] cursor-pointer bg-amber-400 px-6 text-base font-bold tracking-[0.25em] text-black hover:bg-amber-300"
                 >
                   DEPLOY SOLO
                 </Button>
               </div>
-            </div>
-            <div className="mt-3 text-[10px] tracking-widest text-white/35">
-              DESKTOP + MOUSE REQUIRED · CLICK DEPLOY TO LOCK CURSOR
             </div>
           </div>
         </div>
@@ -1162,8 +1240,28 @@ export default function GameShell() {
               <div className="rounded-md border border-white/10 bg-white/[0.04] p-4">
                 <div className="text-[11px] font-bold tracking-[0.25em] text-emerald-300">CREATE SERVER</div>
                 <p className="mt-1 text-[11px] leading-relaxed text-white/55">
-                  Generate a room code and lead the operation. You host the battle.
+                  Generate a room code and lead your team. RED vs BLUE team deathmatch.
                 </p>
+                <div className="mt-3 text-[10px] tracking-[0.25em] text-white/50">TEAM SIZE</div>
+                <div className="mt-1 grid grid-cols-5 gap-1.5">
+                  {([1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as TeamSize[]).map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => applyTeamSize(n)}
+                      className={`h-9 min-h-[36px] cursor-pointer rounded border text-[11px] font-bold tracking-wider transition-colors ${
+                        teamSize === n
+                          ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                          : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+                      }`}
+                    >
+                      {n}v{n}
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-1 text-[10px] tracking-widest text-white/40">
+                  ROOM CAPACITY {teamSize * 2} OPERATORS
+                </div>
                 <div className="mt-3 text-[10px] tracking-[0.25em] text-white/50">BOTS</div>
                 <div className="mt-1 flex gap-2">
                   <button
@@ -1190,7 +1288,7 @@ export default function GameShell() {
                   </button>
                 </div>
                 <div className={`mt-1 text-[10px] tracking-widest ${bots ? 'text-white/40' : 'text-red-300/90'}`}>
-                  {bots ? 'CO-OP VS AI HOSTILES' : 'PVP ENABLED — NO AI HOSTILES'}
+                  {bots ? 'AI FILLS BOTH TEAMS' : 'HUMANS ONLY — UNEVEN TEAMS OK'}
                 </div>
                 <Button
                   onClick={handleCreateSquad}
@@ -1247,81 +1345,155 @@ export default function GameShell() {
 
       {/* ============================ SQUAD LOBBY ============================ */}
       {phase === 'menu' && screen === 'lobby' && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(20,50,35,0.9),rgba(5,8,6,0.97))]">
-          <div className="w-[520px] max-w-[92vw] rounded-lg border border-emerald-400/20 bg-black/60 p-8 text-center text-white shadow-2xl backdrop-blur">
-            <div className="text-[11px] tracking-[0.5em] text-emerald-300/90">SQUAD LOBBY</div>
-            <div className="mt-3 text-5xl font-black tracking-[0.35em] text-amber-300 drop-shadow-lg">
-              {roomCode}
-            </div>
-            <button
-              onClick={copyCode}
-              className="mt-2 cursor-pointer text-[10px] tracking-[0.3em] text-white/50 hover:text-white"
-            >
-              {copied ? '✓ COPIED' : 'CLICK TO COPY CODE'}
-            </button>
-
-            <div className="mx-auto mt-6 max-w-[300px] rounded-md border border-white/10 bg-white/[0.04] p-4 text-left">
-              <div className="mb-2 text-[10px] tracking-[0.3em] text-white/50">
-                OPERATORS ({lobbyPlayers.length}/4)
+        <div className="absolute inset-0 flex items-center justify-center overflow-y-auto bg-[radial-gradient(ellipse_at_center,rgba(20,50,35,0.9),rgba(5,8,6,0.97))]">
+          <div className="my-auto w-[560px] max-w-[94vw] rounded-lg border border-emerald-400/20 bg-black/60 p-6 text-white shadow-2xl backdrop-blur">
+            <div className="text-center">
+              <div className="text-[11px] tracking-[0.5em] text-emerald-300/90">TEAM LOBBY</div>
+              <div className="mt-2 text-4xl font-black tracking-[0.35em] text-amber-300 drop-shadow-lg sm:text-5xl">
+                {roomCode}
               </div>
-              {lobbyPlayers.map((p) => (
-                <div key={p.id} className="flex items-center justify-between border-b border-white/5 py-1.5 text-[13px] last:border-0">
-                  <span className="font-bold tracking-wider text-white/90">
-                    {p.host ? <span className="mr-1.5 text-amber-300">★</span> : null}
-                    {p.name}
-                    {p.id === netRef.current?.id ? (
-                      <span className="ml-2 text-[10px] tracking-widest text-emerald-300">(YOU)</span>
-                    ) : null}
-                  </span>
-                  <span className="text-[10px] tracking-widest text-white/40">
-                    {p.host ? 'HOST' : 'READY'}
-                  </span>
+              <button
+                onClick={copyCode}
+                className="mt-1 cursor-pointer text-[10px] tracking-[0.3em] text-white/50 hover:text-white"
+              >
+                {copied ? '✓ COPIED' : 'CLICK TO COPY CODE'}
+              </button>
+              <div className="mt-2 text-[11px] tracking-[0.25em] text-white/60">
+                {teamSize}v{teamSize} TEAM DEATHMATCH ·{' '}
+                <span className={bots ? 'text-emerald-300' : 'text-red-300'}>
+                  {bots ? 'AI BOTS FILL BOTH TEAMS' : 'HUMANS ONLY'}
+                </span>
+                {!isHost && ' · SET BY HOST'}
+              </div>
+              {isHost && (
+                <button
+                  type="button"
+                  onClick={toggleBots}
+                  className="mt-1 cursor-pointer text-[10px] tracking-[0.3em] text-white/40 hover:text-white/80"
+                >
+                  HOST: TOGGLE BOTS
+                </button>
+              )}
+            </div>
+
+            {/* team columns */}
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              {([
+                { side: 'red' as TeamSide, list: redPlayers, border: 'border-red-500/40', head: 'text-red-300', bg: 'bg-red-950/30' },
+                { side: 'blue' as TeamSide, list: bluePlayers, border: 'border-sky-500/40', head: 'text-sky-300', bg: 'bg-sky-950/30' },
+              ]).map((col) => (
+                <div key={col.side} className={`rounded-md border ${col.border} ${col.bg} p-3`}>
+                  <div className={`mb-2 flex items-center justify-between text-[11px] font-bold tracking-[0.3em] ${col.head}`}>
+                    <span>{col.side.toUpperCase()} TEAM</span>
+                    <span className="text-white/40">{col.list.length}</span>
+                  </div>
+                  {col.list.length === 0 && (
+                    <div className="py-3 text-center text-[10px] tracking-widest text-white/30">
+                      NO OPERATORS
+                    </div>
+                  )}
+                  {col.list.map((p) => (
+                    <div key={p.id} className="border-b border-white/5 py-1.5 last:border-0">
+                      <div className="flex items-center justify-between text-[12px]">
+                        <span className="truncate font-bold tracking-wider text-white/90">
+                          {p.host ? <span className="mr-1 text-amber-300">★</span> : null}
+                          {p.name}
+                          {p.id === netRef.current?.id ? (
+                            <span className="ml-1.5 text-[9px] tracking-widest text-emerald-300">(YOU)</span>
+                          ) : null}
+                        </span>
+                        <span
+                          className={`ml-2 shrink-0 text-[9px] font-bold tracking-widest ${
+                            p.ready ? 'text-emerald-300' : 'text-white/30'
+                          }`}
+                        >
+                          {p.ready ? '✓ READY' : 'NOT READY'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ))}
             </div>
 
-            <div className="mx-auto mt-4 flex max-w-[300px] items-center justify-between rounded-md border border-white/10 bg-white/[0.04] px-4 py-2">
-              <div className="text-left">
-                <div className="text-[10px] tracking-[0.25em] text-white/50">MATCH TYPE</div>
-                <div
-                  className={`text-[12px] font-bold tracking-widest ${
-                    bots ? 'text-emerald-300' : 'text-red-300'
+            {/* my operator controls: pick a side + ready up */}
+            <div className="mt-4 rounded-md border border-white/10 bg-white/[0.04] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-[10px] tracking-[0.25em] text-white/50">YOUR TEAM</div>
+                  <div className="mt-1 flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleTeamSwitch('red')}
+                      className={`h-9 min-h-[36px] cursor-pointer rounded border px-4 text-[11px] font-bold tracking-widest transition-colors ${
+                        meTeam === 'red'
+                          ? 'border-red-400 bg-red-500/25 text-red-200'
+                          : 'border-white/15 bg-transparent text-white/55 hover:bg-white/10'
+                      }`}
+                    >
+                      RED
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleTeamSwitch('blue')}
+                      className={`h-9 min-h-[36px] cursor-pointer rounded border px-4 text-[11px] font-bold tracking-widest transition-colors ${
+                        meTeam === 'blue'
+                          ? 'border-sky-400 bg-sky-500/25 text-sky-200'
+                          : 'border-white/15 bg-transparent text-white/55 hover:bg-white/10'
+                      }`}
+                    >
+                      BLUE
+                    </button>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleToggleReady}
+                  className={`h-11 min-h-[44px] flex-1 cursor-pointer rounded border px-6 text-[13px] font-black tracking-[0.25em] transition-colors sm:flex-none ${
+                    iAmReady
+                      ? 'border-emerald-300 bg-emerald-500/30 text-emerald-100'
+                      : 'border-white/25 bg-white/[0.06] text-white hover:bg-white/15'
                   }`}
                 >
-                  {bots ? 'AI BOTS — CO-OP' : 'NO BOTS — PVP'}
-                </div>
+                  {iAmReady ? '✓ READY' : 'READY UP'}
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={toggleBots}
-                disabled={!isHost}
-                className={`h-9 min-h-[36px] cursor-pointer rounded border px-4 text-[11px] font-bold tracking-widest transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-                  isHost
-                    ? 'border-white/20 bg-transparent text-white hover:bg-white/10'
-                    : 'border-transparent bg-transparent text-white/40'
-                }`}
-              >
-                {isHost ? 'TOGGLE' : 'SET BY HOST'}
-              </button>
+              <div className="mt-2 text-[10px] tracking-widest text-white/40">
+                ROOM {lobbyPlayers.length}/{roomCapacity} · PICK ANY SIDE — UNEVEN TEAMS CAN START
+              </div>
             </div>
+
+            {mpError && (
+              <div className="mt-3 rounded border border-red-500/40 bg-red-950/50 px-3 py-2 text-center text-[12px] font-bold tracking-widest text-red-300">
+                {mpError}
+              </div>
+            )}
 
             {isHost ? (
               <Button
                 onClick={handleLobbyDeploy}
-                className="mt-6 h-12 min-h-[44px] w-full cursor-pointer bg-emerald-500 text-base font-bold tracking-[0.3em] text-black hover:bg-emerald-400"
+                disabled={!allReady}
+                className="mt-4 h-12 min-h-[44px] w-full cursor-pointer bg-emerald-500 text-base font-bold tracking-[0.3em] text-black hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                START OPERATION
+                {allReady ? 'START OPERATION' : `WAITING — ${notReadyCount} NOT READY`}
               </Button>
             ) : (
-              <div className="mt-6 flex items-center justify-center gap-2 text-[12px] tracking-[0.25em] text-emerald-300/90">
-                <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
-                WAITING FOR HOST TO START…
+              <div className="mt-4 flex flex-col items-center gap-1.5">
+                <div className="flex items-center justify-center gap-2 text-[12px] tracking-[0.25em] text-emerald-300/90">
+                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                  {iAmReady ? 'READY — WAITING FOR HOST TO START…' : 'READY UP TO HELP START THE MATCH'}
+                </div>
+              </div>
+            )}
+            {!allReady && (
+              <div className="mt-2 text-center text-[10px] tracking-widest text-amber-300/70">
+                THE MATCH STARTS ONLY WHEN EVERY OPERATOR IS READY
               </div>
             )}
 
             <button
               onClick={handleLeaveSquad}
-              className="mt-4 cursor-pointer text-[11px] tracking-[0.3em] text-white/45 hover:text-white/80"
+              className="mt-4 block w-full cursor-pointer text-center text-[11px] tracking-[0.3em] text-white/45 hover:text-white/80"
             >
               ← LEAVE SQUAD
             </button>
