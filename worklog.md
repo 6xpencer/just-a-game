@@ -155,3 +155,19 @@ Work Log:
 Stage Summary:
 - Floating Next.js icon gone; deployed (standalone production) build is immutable/read-only with no runtime file writes.
 - In combat, accidental Ctrl+W can no longer close the tab (keyboard lock in fullscreen), game controls unaffected, and ESC is the only way out (pause + windowed). Fullscreen auto re-engages on RESUME/redeploy.
+
+---
+Task ID: 8
+Agent: main (Z.ai Code)
+Task: Fix "no display at all in fullscreen" + add hit & kill indicators (user: hitmarker invisible in fullscreen, no death feedback)
+
+Work Log:
+- ROOT CAUSE (fullscreen blank): engine fullscreened the CANVAS CONTAINER element, so only the 3D canvas rendered on screen — every HUD/menu overlay (sibling of that container) vanished. Fixed in engine.ts enterImmersive(): now requests fullscreen on document.documentElement (whole page), HUD/menus stay visible; keyboard lock unaffected.
+- New engine event onKillConfirm({name, points, head, boss}) fired from all kill paths: onEnemyKilled (solo/co-op bot kills), onBossKilled (local boss), onNetDie boss + bot branches (client-side MP kills), onNetPkill (PvP kills — also credits killer +100 personal score/kills; game-server now sends victim name vn in mp:pkill).
+- GameShell: Hitmarker upgraded — 20-26px arms, 2.5-3px thick, glow, color-coded (white=body hit, amber=headshot, red=kill), kill adds expanding red ring (hm-ring). New KillConfirm banner — CoD-style center confirmation below crosshair: "+150 ELIMINATED OPFOR GRUNT" (+HEADSHOT BONUS line, red/gold HIGH-VALUE TARGET ELIMINATED for bosses), 1.8s pop-and-fade animation. Wired onKillConfirm → state (1.8s auto-clear); hitmarker window extended 240→430ms.
+- FIXED off-center animation bug: Tailwind v4 -translate-x-1/2 uses the CSS `translate` property, which COMPOSES with keyframe `transform` — hm-pop / kc-pop / msg-in keyframes double-shifted animated elements left. Keyframes now animate scale/translateY only (centering stays in Tailwind classes); hm-ring keeps its own translate(-50%,-50%) (no Tailwind translate on that div).
+- Verified E2E with agent-browser: deploy → fullscreenElement === documentElement (page-level), full HUD visible in fullscreen (compass/score/minimap/health/ammo/crosshair); live-fire test: teleported grunt 4m ahead, held LMB burst → real headshot kill: kills=1 score=150, kill feed "[HS] OpFor Grunt eliminated — HEADSHOT", enemy death animation, hostiles 6→5; DOM checks: KillConfirm banner offByX=0 (perfectly centered), hitmarker offBy(0,0) with kill-ring rendered; lint clean, no page errors.
+
+Stage Summary:
+- Fullscreen now shows the ENTIRE display (HUD + menus) — root cause was element-scoped fullscreen, fixed via documentElement.
+- Every hit and kill now has unmissable feedback: color-coded hitmarker (white/amber/red + kill ring), center kill-confirm banner with points + victim name + headshot/boss variants, kill feed, and score updates — in solo, co-op bots, bosses, and PvP.

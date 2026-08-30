@@ -336,7 +336,7 @@ io.on('connection', (socket) => {
         text: `${me.name} [${me.team.toUpperCase()}] was killed by ${cleanName(m?.killer, 'hostiles')}`,
         head: false,
       });
-      if (m?.kid) io.to(r.code).emit('mp:pkill', { kid: m.kid });
+      if (m?.kid) io.to(r.code).emit('mp:pkill', { kid: m.kid, vn: me.name });
     }
   });
 });

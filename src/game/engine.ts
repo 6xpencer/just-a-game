@@ -158,6 +158,7 @@ export interface DeathStats {
 export interface EngineEvents {
   onHud(h: HudSnapshot): void;
   onHitmarker(head: boolean, kill: boolean): void;
+  onKillConfirm(info: { name: string; points: number; head: boolean; boss: boolean }): void;
   onKillFeed(text: string, head: boolean): void;
   onDamageFrom(angleDeg: number): void;
   onCenterMsg(text: string, sub: string): void;
@@ -497,8 +498,11 @@ export class Game {
   private async enterImmersive(): Promise<void> {
     if (this.immersive && document.fullscreenElement) return;
     try {
-      if (!document.fullscreenElement && this.container.requestFullscreen) {
-        await this.container.requestFullscreen();
+      // fullscreen the WHOLE PAGE (documentElement) — never the canvas
+      // container alone, otherwise every HUD overlay outside it vanishes
+      const target = document.documentElement;
+      if (!document.fullscreenElement && target.requestFullscreen) {
+        await target.requestFullscreen();
       }
     } catch {
       /* denied — windowed play is still fine */
@@ -1386,6 +1390,12 @@ export class Game {
       this.kills++;
       this.score += e.stats.score + (head ? 50 : 0);
       this.sfx.enemyDeath(e.position.distanceTo(this.pos));
+      this.events.onKillConfirm({
+        name: e.kindName(),
+        points: e.stats.score + (head ? 50 : 0),
+        head,
+        boss: false,
+      });
       this.events.onKillFeed(`${e.kindName()} eliminated${head ? ' — HEADSHOT' : ''}`, head);
     } else {
       this.events.onKillFeed(`${kname} eliminated ${e.kindName()}`, head);
@@ -1451,6 +1461,7 @@ export class Game {
     if (kid === this.meId) {
       this.kills++;
       this.score += pts;
+      this.events.onKillConfirm({ name: `${boss.kind} LV.${boss.level}`, points: pts, head: false, boss: true });
     }
     this.bossKills++;
     this.sfx.bossDeath();
@@ -1908,6 +1919,7 @@ export class Game {
       if (m.k === this.meId) {
         this.kills++;
         this.score += m.sc;
+        this.events.onKillConfirm({ name: m.n, points: m.sc, head: false, boss: true });
       }
       this.events.onKillFeed(`${m.kn} eliminated ${m.n}`, false);
       this.events.onCenterMsg('BOSS ELIMINATED', `+${m.sc} PTS`);
@@ -1942,6 +1954,7 @@ export class Game {
     if (m.k === this.meId) {
       this.kills++;
       this.score += m.sc + (m.h ? 50 : 0);
+      this.events.onKillConfirm({ name: m.n, points: m.sc + (m.h ? 50 : 0), head: m.h, boss: false });
       this.events.onKillFeed(`${m.n} eliminated${m.h ? ' — HEADSHOT' : ''}`, m.h);
       if (re) this.sfx.enemyDeath(re.position.distanceTo(this.pos));
     } else {
@@ -2038,8 +2051,13 @@ export class Game {
     if (d < 70) this.sfx.enemyShot(d, false);
   }
 
-  /** Host: a player-vs-player kill happened — credit the killer's team. */
-  private onNetPkill(m: { kid?: string }) {
+  /** PvP kill broadcast — credit the killer (personal + team + kill banner). */
+  private onNetPkill(m: { kid?: string; vn?: string }) {
+    if (m?.kid === this.meId) {
+      this.kills++;
+      this.score += 100;
+      this.events.onKillConfirm({ name: m.vn ?? 'HOSTILE OPERATOR', points: 100, head: false, boss: false });
+    }
     if (this.netMode !== 'host' || !m?.kid) return;
     const team = this.teamOfId(m.kid);
     if (team) this.bumpTeamScore(team);

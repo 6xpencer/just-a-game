@@ -120,7 +120,7 @@ export interface NetEngineHandlers {
   /** Host relays a PvP damage application to the victim. */
   onPkDmg(m: NetPkDmgMsg): void;
   /** Host: relayed player-vs-player kill (team scoring). */
-  onPkill(m: { kid?: string }): void;
+  onPkill(m: { kid?: string; vn?: string }): void;
   /** Clients: authoritative team score / match clock from the host. */
   onScore(m: NetScoreMsg): void;
   /** Match ended — the host sent everyone back to the lobby. */
@@ -207,7 +207,7 @@ export class NetClient {
     this.socket.on('mp:feed', (m: { text: string; head: boolean }) => {
       this.engine?.onFeed(m.text, m.head);
     });
-    this.socket.on('mp:pkill', (m: { kid?: string }) => this.engine?.onPkill(m));
+    this.socket.on('mp:pkill', (m: { kid?: string; vn?: string }) => this.engine?.onPkill(m));
     this.socket.on('e:score', (m: NetScoreMsg) => this.engine?.onScore(m));
     this.socket.on('mp:ended', () => {
       this.onEnded();

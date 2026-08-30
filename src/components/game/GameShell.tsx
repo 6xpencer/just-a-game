@@ -245,19 +245,72 @@ function Crosshair({ hud }: { hud: HudSnapshot }) {
 
 function Hitmarker({ marker }: { marker: { id: number; head: boolean; kill: boolean } | null }) {
   if (!marker) return null;
-  const color = marker.kill ? '#ff4a3d' : '#ffffff';
+  // color-coded: white = body hit · amber = headshot · red = kill
+  const color = marker.kill ? '#ff4a3d' : marker.head ? '#ffc83d' : '#ffffff';
   const arm = (rot: number) => (
     <div
-      className="absolute left-1/2 top-1/2 h-[2px] w-3.5 origin-left"
-      style={{ background: color, transform: `rotate(${rot}deg) translate(6px, -1px)` }}
+      className="absolute left-1/2 top-1/2 origin-left"
+      style={{
+        background: color,
+        height: marker.kill ? 3 : 2.5,
+        width: marker.kill ? 26 : 20,
+        boxShadow: `0 0 6px ${color}`,
+        transform: `rotate(${rot}deg) translate(${marker.kill ? 8 : 7}px, -50%)`,
+      }}
     />
   );
   return (
-    <div key={marker.id} className="hitmarker-anim pointer-events-none absolute left-1/2 top-1/2 h-10 w-10 -translate-x-1/2 -translate-y-1/2">
+    <div
+      key={marker.id}
+      className="hitmarker-anim pointer-events-none absolute left-1/2 top-1/2 h-16 w-16 -translate-x-1/2 -translate-y-1/2"
+    >
       {arm(45)}
       {arm(135)}
       {arm(225)}
       {arm(315)}
+      {marker.kill && (
+        <div
+          className="kill-ring absolute left-1/2 top-1/2 h-14 w-14 rounded-full border-2"
+          style={{ borderColor: color, boxShadow: `0 0 12px ${color}` }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** CoD-style center-screen kill confirmation below the crosshair:
+ *  "+150 ELIMINATED — OPFOR GRUNT" (+ headshot / boss variants). */
+function KillConfirm({
+  kc,
+}: {
+  kc: { id: number; name: string; points: number; head: boolean; boss: boolean } | null;
+}) {
+  if (!kc) return null;
+  const border = kc.boss
+    ? 'border-red-400/60 bg-red-950/55'
+    : kc.head
+      ? 'border-amber-400/60 bg-amber-950/50'
+      : 'border-white/25 bg-black/55';
+  const label = kc.boss ? 'HIGH-VALUE TARGET ELIMINATED' : 'ELIMINATED';
+  return (
+    <div
+      key={kc.id}
+      className="killconfirm-anim pointer-events-none absolute left-1/2 top-[59%] flex -translate-x-1/2 flex-col items-center gap-1.5"
+    >
+      <div className={`flex items-center gap-3 rounded-md border px-5 py-2 backdrop-blur-[2px] ${border}`}>
+        <span className="text-2xl font-black tabular-nums text-amber-300 drop-shadow-[0_0_8px_rgba(255,180,40,0.5)]">
+          +{kc.points}
+        </span>
+        <span className="text-sm font-bold tracking-[0.3em] text-white">{label}</span>
+        <span className="max-w-[220px] truncate text-sm font-bold tracking-wider text-red-300">
+          {kc.name}
+        </span>
+      </div>
+      {kc.head && (
+        <div className="text-[11px] font-bold tracking-[0.4em] text-amber-300 drop-shadow-[0_0_6px_rgba(255,180,40,0.6)]">
+          HEADSHOT BONUS
+        </div>
+      )}
     </div>
   );
 }
@@ -538,6 +591,13 @@ export default function GameShell() {
   const [hud, setHud] = useState<HudSnapshot | null>(null);
   const [feed, setFeed] = useState<FeedItem[]>([]);
   const [marker, setMarker] = useState<{ id: number; head: boolean; kill: boolean } | null>(null);
+  const [killConf, setKillConf] = useState<{
+    id: number;
+    name: string;
+    points: number;
+    head: boolean;
+    boss: boolean;
+  } | null>(null);
   const [dmgMarks, setDmgMarks] = useState<DmgMark[]>([]);
   const [pips, setPips] = useState<Pip[]>([]);
   const [msg, setMsg] = useState<Msg | null>(null);
@@ -603,7 +663,15 @@ export default function GameShell() {
         setMarker(m);
         window.setTimeout(() => {
           if (mountedRef.current) setMarker((cur) => (cur && cur.id === m.id ? null : cur));
-        }, 240);
+        }, 430);
+      },
+      onKillConfirm: (info) => {
+        if (!mountedRef.current) return;
+        const k = { id: nextId(), ...info };
+        setKillConf(k);
+        window.setTimeout(() => {
+          if (mountedRef.current) setKillConf((cur) => (cur && cur.id === k.id ? null : cur));
+        }, 1800);
       },
       onKillFeed: (text, head) => {
         if (!mountedRef.current) return;
@@ -1197,11 +1265,12 @@ export default function GameShell() {
             )}
           </div>
 
-          {/* crosshair + ADS reticle + hitmarker */}
+          {/* crosshair + ADS reticle + hitmarker + kill confirm */}
           <Crosshair hud={hud} />
           <AdsReticle hud={hud} />
           <ScopeOverlay hud={hud} />
           <Hitmarker marker={marker} />
+          <KillConfirm kc={killConf} />
 
           {/* damage vignette */}
           <div
@@ -2133,19 +2202,39 @@ export default function GameShell() {
 
       <style jsx global>{`
         .hitmarker-anim {
-          animation: hm-pop 0.22s ease-out forwards;
+          animation: hm-pop 0.42s ease-out forwards;
         }
         @keyframes hm-pop {
-          0% { transform: translate(-50%, -50%) scale(1.5); opacity: 0; }
-          30% { opacity: 1; }
-          100% { transform: translate(-50%, -50%) scale(0.9); opacity: 0; }
+          /* centering comes from the Tailwind translate property — animate scale only,
+             otherwise transform + translate would double-shift the marker */
+          0% { transform: scale(1.7); opacity: 0; }
+          18% { opacity: 1; }
+          55% { transform: scale(1); opacity: 1; }
+          100% { transform: scale(0.9); opacity: 0; }
+        }
+        .kill-ring {
+          animation: hm-ring 0.5s ease-out forwards;
+        }
+        @keyframes hm-ring {
+          0% { transform: translate(-50%, -50%) scale(0.35); opacity: 0.95; }
+          100% { transform: translate(-50%, -50%) scale(1.7); opacity: 0; }
+        }
+        .killconfirm-anim {
+          animation: kc-pop 1.8s cubic-bezier(0.2, 0.9, 0.3, 1) forwards;
+        }
+        @keyframes kc-pop {
+          0% { transform: scale(0.7); opacity: 0; }
+          7% { transform: scale(1.1); opacity: 1; }
+          13% { transform: scale(1); }
+          76% { transform: scale(1); opacity: 1; }
+          100% { transform: translateY(-12px) scale(0.98); opacity: 0; }
         }
         .msg-anim {
           animation: msg-in 0.35s ease-out;
         }
         @keyframes msg-in {
-          from { transform: translate(-50%, 8px); opacity: 0; }
-          to { transform: translate(-50%, 0); opacity: 1; }
+          from { transform: translateY(8px); opacity: 0; }
+          to { transform: translateY(0); opacity: 1; }
         }
         .dmg-fade {
           animation: dmg-out 1.1s ease-out forwards;
