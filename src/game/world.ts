@@ -541,6 +541,29 @@ export class World {
     this.sun.target.updateMatrixWorld();
   }
 
+  /**
+   * Live graphics settings (quality menu).
+   *  - shadows: toggle the sun's shadow casting
+   *  - shadowSize: shadow map resolution (512..2048)
+   *  - fogFar: render distance in meters (also drives the fog curtain)
+   */
+  applyGraphics(opts: { shadows: boolean; shadowSize: number; fogFar: number }) {
+    this.sun.castShadow = opts.shadows;
+    const size = Math.max(256, Math.round(opts.shadowSize));
+    if (this.sun.shadow.mapSize.x !== size) {
+      this.sun.shadow.mapSize.set(size, size);
+      if (this.sun.shadow.map) {
+        this.sun.shadow.map.dispose();
+        this.sun.shadow.map = null;
+      }
+    }
+    const fog = this.scene.fog;
+    if (fog instanceof THREE.Fog) {
+      fog.far = Math.max(90, opts.fogFar);
+      fog.near = Math.min(70, fog.far * 0.3);
+    }
+  }
+
   // --------------------------------------------------------------- collision
 
   /** Push a circle (XZ) out of any collider it overlaps. Mutates pos.x/z. */

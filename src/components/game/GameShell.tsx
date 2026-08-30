@@ -11,9 +11,12 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
   Game,
+  DEFAULT_SETTINGS,
   type DeathStats,
   type GamePhase,
+  type GameSettings,
   type HudSnapshot,
+  type QualityPreset,
   type RadarDot,
 } from '@/game/engine';
 import { NetClient, type LobbyPlayer } from '@/game/net';
@@ -266,14 +269,25 @@ export default function GameShell() {
   const [msg, setMsg] = useState<Msg | null>(null);
   const [deathStats, setDeathStats] = useState<DeathStats | null>(null);
   const [best, setBest] = useState(0);
-  const [sens, setSens] = useState(1);
   const [muted, setMuted] = useState(false);
+
+  // settings (persisted + live-applied to the engine)
+  const [settings, setSettings] = useState<GameSettings>(DEFAULT_SETTINGS);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // multiplayer lobby state
   const netRef = useRef<NetClient | null>(null);
   const isHostRef = useRef(false);
   const [screen, setScreen] = useState<'menu' | 'mp' | 'lobby'>('menu');
-  const [callsign, setCallsign] = useState(() => `Operator-${Math.floor(100 + Math.random() * 900)}`);
+  const [callsign, setCallsign] = useState(() => {
+    try {
+      const saved = localStorage.getItem('sandstorm_callsign');
+      if (saved && saved.trim()) return saved;
+    } catch {
+      /* ssr / storage unavailable */
+    }
+    return `Operator-${Math.floor(100 + Math.random() * 900)}`;
+  });
   const [joinCode, setJoinCode] = useState('');
   const [roomCode, setRoomCode] = useState('');
   const [lobbyPlayers, setLobbyPlayers] = useState<LobbyPlayer[]>([]);
@@ -281,6 +295,8 @@ export default function GameShell() {
   const [mpError, setMpError] = useState('');
   const [mpBusy, setMpBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [bots, setBots] = useState(true);
+  const botsRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -364,8 +380,42 @@ export default function GameShell() {
   }, []);
 
   useEffect(() => {
-    if (gameRef.current) gameRef.current.sensitivity = sens;
-  }, [sens]);
+    // load persisted settings + callsign once on mount
+    try {
+      const raw = localStorage.getItem('sandstorm_settings_v1');
+      if (raw) setSettings({ ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<GameSettings>) });
+      const cs = localStorage.getItem('sandstorm_callsign');
+      if (cs && cs.trim()) setCallsign(cs);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('sandstorm_settings_v1', JSON.stringify(settings));
+    } catch {
+      /* ignore */
+    }
+    gameRef.current?.applySettings(settings);
+  }, [settings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('sandstorm_callsign', callsign.trim());
+    } catch {
+      /* ignore */
+    }
+  }, [callsign]);
+
+  const updateSetting = useCallback(<K extends keyof GameSettings>(k: K, v: GameSettings[K]) => {
+    setSettings((s) => ({ ...s, [k]: v }));
+  }, []);
+
+  const applyBots = useCallback((b: boolean) => {
+    botsRef.current = b;
+    setBots(b);
+  }, []);
 
   const handleDeploy = useCallback(() => {
     setDeathStats(null);
@@ -385,30 +435,42 @@ export default function GameShell() {
 
   // ------------------------------------------------------- multiplayer UI
 
-  const attachNetHandlers = useCallback((net: NetClient) => {
-    net.onLobby = (players) => {
-      if (mountedRef.current) setLobbyPlayers(players);
-    };
-    net.onPromoted = (h) => {
-      isHostRef.current = h;
-      if (mountedRef.current) setIsHost(h);
-    };
-    net.onStart = () => {
-      const g = gameRef.current;
-      const n = netRef.current;
-      if (g && n) g.startMultiplayer(n, isHostRef.current ? 'host' : 'client');
-    };
-    net.onDisbanded = () => {
-      if (!mountedRef.current) return;
-      setScreen('menu');
-      setMpError('HOST DISCONNECTED — SQUAD DISBANDED');
-      setLobbyPlayers([]);
-      setRoomCode('');
-    };
-  }, []);
+  const attachNetHandlers = useCallback(
+    (net: NetClient) => {
+      net.onLobby = (players, botsFlag) => {
+        if (mountedRef.current) setLobbyPlayers(players);
+        if (typeof botsFlag === 'boolean') applyBots(botsFlag);
+      };
+      net.onBots = (b) => {
+        if (mountedRef.current) applyBots(b);
+      };
+      net.onPromoted = (h) => {
+        isHostRef.current = h;
+        if (mountedRef.current) setIsHost(h);
+      };
+      net.onStart = () => {
+        const g = gameRef.current;
+        const n = netRef.current;
+        if (g && n) g.startMultiplayer(n, isHostRef.current ? 'host' : 'client', botsRef.current);
+      };
+      net.onDisbanded = () => {
+        if (!mountedRef.current) return;
+        setScreen('menu');
+        setMpError('HOST DISCONNECTED — SQUAD DISBANDED');
+        setLobbyPlayers([]);
+        setRoomCode('');
+      };
+    },
+    [applyBots]
+  );
 
   const handleCreateSquad = useCallback(async () => {
     if (mpBusy) return;
+    const name = callsign.trim();
+    if (!name) {
+      setMpError('ENTER A CALLSIGN BEFORE CREATING A SERVER');
+      return;
+    }
     setMpBusy(true);
     setMpError('');
     const net = new NetClient();
@@ -416,7 +478,7 @@ export default function GameShell() {
     attachNetHandlers(net);
     try {
       await net.waitReady();
-      const ack = await net.create(callsign.trim() || 'Commander');
+      const ack = await net.create(name, botsRef.current);
       if (!ack.ok) {
         setMpError(ack.error ?? 'FAILED TO CREATE SQUAD');
         net.disconnect();
@@ -427,6 +489,7 @@ export default function GameShell() {
       setIsHost(true);
       setRoomCode(ack.code ?? '');
       setLobbyPlayers(ack.players ?? []);
+      if (typeof ack.bots === 'boolean') applyBots(ack.bots);
       (window as unknown as { __net?: NetClient }).__net = net;
       setScreen('lobby');
     } catch (e) {
@@ -436,10 +499,15 @@ export default function GameShell() {
     } finally {
       setMpBusy(false);
     }
-  }, [callsign, attachNetHandlers, mpBusy]);
+  }, [callsign, attachNetHandlers, mpBusy, applyBots]);
 
   const handleJoinSquad = useCallback(async () => {
     if (mpBusy) return;
+    const name = callsign.trim();
+    if (!name) {
+      setMpError('ENTER A CALLSIGN BEFORE JOINING');
+      return;
+    }
     const code = joinCode.trim().toUpperCase();
     if (code.length < 4) {
       setMpError('ENTER A VALID SQUAD CODE');
@@ -452,7 +520,7 @@ export default function GameShell() {
     attachNetHandlers(net);
     try {
       await net.waitReady();
-      const ack = await net.join(code, callsign.trim() || 'Operator');
+      const ack = await net.join(code, name);
       if (!ack.ok) {
         setMpError(ack.error ?? 'SQUAD NOT FOUND');
         net.disconnect();
@@ -463,6 +531,7 @@ export default function GameShell() {
       setIsHost(false);
       setRoomCode(ack.code ?? code);
       setLobbyPlayers(ack.players ?? []);
+      if (typeof ack.bots === 'boolean') applyBots(ack.bots);
       (window as unknown as { __net?: NetClient }).__net = net;
       setScreen('lobby');
     } catch (e) {
@@ -472,7 +541,7 @@ export default function GameShell() {
     } finally {
       setMpBusy(false);
     }
-  }, [callsign, joinCode, attachNetHandlers, mpBusy]);
+  }, [callsign, joinCode, attachNetHandlers, mpBusy, applyBots]);
 
   const handleLobbyDeploy = useCallback(() => {
     // host starts; the server relays mp:started to every other squad member
@@ -498,6 +567,14 @@ export default function GameShell() {
       /* clipboard unavailable */
     }
   }, [roomCode]);
+
+  /** Host-only: flip the AI-bots room option (lobby, pre-start). */
+  const toggleBots = useCallback(() => {
+    if (!isHostRef.current) return;
+    const next = !botsRef.current;
+    applyBots(next);
+    netRef.current?.setBots(next);
+  }, [applyBots]);
 
   // prune stale pips periodically
   useEffect(() => {
@@ -594,6 +671,11 @@ export default function GameShell() {
 
           {/* kill feed top-right */}
           <div className="absolute right-4 top-4 flex w-[300px] flex-col items-end gap-1">
+            {settings.showFps && (
+              <div className="rounded-sm border border-white/10 bg-black/40 px-2 py-1 text-[11px] font-bold tracking-widest text-emerald-300 backdrop-blur-[2px]">
+                {hud.fps} FPS
+              </div>
+            )}
             {feed.map((f) => (
               <div
                 key={f.id}
@@ -650,7 +732,7 @@ export default function GameShell() {
               </div>
             ) : (
               <div className="mt-1 text-[10px] tracking-[0.2em] text-white/40">
-                {hud.ammo === 0 ? 'PRESS R TO RELOAD' : 'RMB FIRE · LMB AIM'}
+                {hud.ammo === 0 ? 'PRESS R TO RELOAD' : 'LMB FIRE · RMB AIM'}
               </div>
             )}
           </div>
@@ -725,8 +807,8 @@ export default function GameShell() {
               <span className="text-white/50">MOVE</span><span className="font-bold">W A S D</span>
               <span className="text-white/50">JUMP</span><span className="font-bold">SPACE</span>
               <span className="text-white/50">SPRINT / CROUCH</span><span className="font-bold">SHIFT / C</span>
-              <span className="text-white/50">FIRE (FULL-AUTO)</span><span className="font-bold text-amber-300">RIGHT MOUSE</span>
-              <span className="text-white/50">AIM DOWN SIGHTS</span><span className="font-bold text-amber-300">LEFT MOUSE</span>
+              <span className="text-white/50">FIRE (FULL-AUTO)</span><span className="font-bold text-amber-300">LEFT MOUSE</span>
+              <span className="text-white/50">AIM DOWN SIGHTS</span><span className="font-bold text-amber-300">RIGHT MOUSE</span>
               <span className="text-white/50">RELOAD</span><span className="font-bold">R</span>
               <span className="text-white/50">PAUSE / MUTE</span><span className="font-bold">ESC / M</span>
             </div>
@@ -736,6 +818,13 @@ export default function GameShell() {
                 BEST SCORE <span className="ml-1 text-base font-bold text-white">{best.toLocaleString()}</span>
               </div>
               <div className="flex gap-3">
+                <Button
+                  onClick={() => setSettingsOpen(true)}
+                  variant="outline"
+                  className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent px-5 text-sm font-bold tracking-[0.2em] text-white hover:bg-white/10"
+                >
+                  SETTINGS
+                </Button>
                 <Button
                   onClick={() => setScreen('mp')}
                   variant="outline"
@@ -767,8 +856,9 @@ export default function GameShell() {
               MULTIPLAYER <span className="text-emerald-300">DEPLOY</span>
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-white/70">
-              Fight side by side against the AI occupation. Create a squad and share the code,
-              or enter a squad code to join your team.
+              Squad up on the same network. Create a server and share the room code, or enter a
+              code to join. Rooms live in memory on the match host — no accounts, no database.
+              If you reload the page, just re-enter your callsign and join again.
             </p>
 
             <div className="mt-5">
@@ -785,10 +875,38 @@ export default function GameShell() {
 
             <div className="mt-5 grid gap-5 sm:grid-cols-2">
               <div className="rounded-md border border-white/10 bg-white/[0.04] p-4">
-                <div className="text-[11px] font-bold tracking-[0.25em] text-emerald-300">CREATE SQUAD</div>
+                <div className="text-[11px] font-bold tracking-[0.25em] text-emerald-300">CREATE SERVER</div>
                 <p className="mt-1 text-[11px] leading-relaxed text-white/55">
-                  Generate a squad code and lead the operation. You host the battle.
+                  Generate a room code and lead the operation. You host the battle.
                 </p>
+                <div className="mt-3 text-[10px] tracking-[0.25em] text-white/50">BOTS</div>
+                <div className="mt-1 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => applyBots(true)}
+                    className={`h-9 min-h-[36px] flex-1 cursor-pointer rounded border text-[11px] font-bold tracking-widest transition-colors ${
+                      bots
+                        ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                        : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+                    }`}
+                  >
+                    WITH BOTS
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyBots(false)}
+                    className={`h-9 min-h-[36px] flex-1 cursor-pointer rounded border text-[11px] font-bold tracking-widest transition-colors ${
+                      !bots
+                        ? 'border-red-400 bg-red-500/20 text-red-200'
+                        : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+                    }`}
+                  >
+                    NO BOTS
+                  </button>
+                </div>
+                <div className={`mt-1 text-[10px] tracking-widest ${bots ? 'text-white/40' : 'text-red-300/90'}`}>
+                  {bots ? 'CO-OP VS AI HOSTILES' : 'PVP ENABLED — NO AI HOSTILES'}
+                </div>
                 <Button
                   onClick={handleCreateSquad}
                   disabled={mpBusy}
@@ -798,9 +916,9 @@ export default function GameShell() {
                 </Button>
               </div>
               <div className="rounded-md border border-white/10 bg-white/[0.04] p-4">
-                <div className="text-[11px] font-bold tracking-[0.25em] text-amber-300">JOIN SQUAD</div>
+                <div className="text-[11px] font-bold tracking-[0.25em] text-amber-300">JOIN SERVER</div>
                 <p className="mt-1 text-[11px] leading-relaxed text-white/55">
-                  Enter the 5-character squad code from your teammate.
+                  Enter the 5-character room code from your teammate.
                 </p>
                 <Input
                   value={joinCode}
@@ -877,6 +995,31 @@ export default function GameShell() {
               ))}
             </div>
 
+            <div className="mx-auto mt-4 flex max-w-[300px] items-center justify-between rounded-md border border-white/10 bg-white/[0.04] px-4 py-2">
+              <div className="text-left">
+                <div className="text-[10px] tracking-[0.25em] text-white/50">MATCH TYPE</div>
+                <div
+                  className={`text-[12px] font-bold tracking-widest ${
+                    bots ? 'text-emerald-300' : 'text-red-300'
+                  }`}
+                >
+                  {bots ? 'AI BOTS — CO-OP' : 'NO BOTS — PVP'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={toggleBots}
+                disabled={!isHost}
+                className={`h-9 min-h-[36px] cursor-pointer rounded border px-4 text-[11px] font-bold tracking-widest transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                  isHost
+                    ? 'border-white/20 bg-transparent text-white hover:bg-white/10'
+                    : 'border-transparent bg-transparent text-white/40'
+                }`}
+              >
+                {isHost ? 'TOGGLE' : 'SET BY HOST'}
+              </button>
+            </div>
+
             {isHost ? (
               <Button
                 onClick={handleLobbyDeploy}
@@ -916,18 +1059,25 @@ export default function GameShell() {
             <div className="mt-5">
               <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
                 <span>MOUSE SENSITIVITY</span>
-                <span>{sens.toFixed(2)}</span>
+                <span>{settings.sensitivity.toFixed(2)}</span>
               </div>
               <input
                 type="range"
-                min={0.3}
-                max={2}
+                min={0.2}
+                max={3}
                 step={0.05}
-                value={sens}
-                onChange={(e) => setSens(Number(e.target.value))}
+                value={settings.sensitivity}
+                onChange={(e) => updateSetting('sensitivity', Number(e.target.value))}
                 className="h-2 w-full cursor-pointer accent-amber-400"
                 aria-label="Mouse sensitivity"
               />
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="mt-3 w-full cursor-pointer rounded border border-white/20 bg-transparent py-2 text-[12px] font-bold tracking-[0.25em] text-white hover:bg-white/10"
+              >
+                SETTINGS — GRAPHICS · AUDIO · CONTROLS
+              </button>
             </div>
             <div className="mt-6 flex flex-col gap-3">
               {hud?.mpMode && (
@@ -1037,6 +1187,151 @@ export default function GameShell() {
             >
               REDEPLOY
             </Button>
+          </div>
+        </div>
+      )}
+
+      {/* ============================ SETTINGS ============================ */}
+      {settingsOpen && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 backdrop-blur-sm">
+          <div className="max-h-[92vh] w-[540px] max-w-[94vw] overflow-y-auto rounded-lg border border-white/10 bg-black/85 p-7 text-white shadow-2xl">
+            <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // LOADOUT CONFIG</div>
+            <h2 className="mt-1 text-2xl font-black tracking-[0.25em]">SETTINGS</h2>
+
+            {/* CONTROLS */}
+            <div className="mt-5 text-[10px] tracking-[0.3em] text-white/40">CONTROLS</div>
+            <div className="mt-2">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>MOUSE SENSITIVITY</span>
+                <span>{settings.sensitivity.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min={0.2}
+                max={3}
+                step={0.05}
+                value={settings.sensitivity}
+                onChange={(e) => updateSetting('sensitivity', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="Mouse sensitivity"
+              />
+            </div>
+            <label className="mt-3 flex cursor-pointer items-center gap-3 text-[12px] tracking-[0.15em] text-white/80">
+              <input
+                type="checkbox"
+                checked={settings.invertY}
+                onChange={(e) => updateSetting('invertY', e.target.checked)}
+                className="h-4 w-4 cursor-pointer accent-amber-400"
+              />
+              INVERT Y-AXIS
+            </label>
+
+            {/* VIEW & AUDIO */}
+            <div className="mt-5 text-[10px] tracking-[0.3em] text-white/40">VIEW &amp; AUDIO</div>
+            <div className="mt-2">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>FIELD OF VIEW</span>
+                <span>{settings.fov}&deg;</span>
+              </div>
+              <input
+                type="range"
+                min={60}
+                max={110}
+                step={1}
+                value={settings.fov}
+                onChange={(e) => updateSetting('fov', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="Field of view"
+              />
+            </div>
+            <div className="mt-3">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>MASTER VOLUME</span>
+                <span>{Math.round(settings.volume * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={settings.volume}
+                onChange={(e) => updateSetting('volume', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="Master volume"
+              />
+            </div>
+
+            {/* GRAPHICS */}
+            <div className="mt-5 text-[10px] tracking-[0.3em] text-white/40">GRAPHICS</div>
+            <div className="mt-2 grid grid-cols-4 gap-2">
+              {(['low', 'medium', 'high', 'ultra'] as QualityPreset[]).map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => updateSetting('quality', q)}
+                  className={`h-9 min-h-[36px] cursor-pointer rounded border text-[11px] font-bold tracking-widest transition-colors ${
+                    settings.quality === q
+                      ? 'border-amber-400 bg-amber-400 text-black'
+                      : 'border-white/15 bg-transparent text-white/70 hover:bg-white/10'
+                  }`}
+                >
+                  {q.toUpperCase()}
+                </button>
+              ))}
+            </div>
+            <label className="mt-3 flex cursor-pointer items-center gap-3 text-[12px] tracking-[0.15em] text-white/80">
+              <input
+                type="checkbox"
+                checked={settings.shadows}
+                onChange={(e) => updateSetting('shadows', e.target.checked)}
+                className="h-4 w-4 cursor-pointer accent-amber-400"
+              />
+              SUN SHADOWS
+            </label>
+            <div className="mt-3">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>RENDER DISTANCE</span>
+                <span>{settings.renderDistance} M</span>
+              </div>
+              <input
+                type="range"
+                min={120}
+                max={380}
+                step={5}
+                value={settings.renderDistance}
+                onChange={(e) => updateSetting('renderDistance', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="Render distance"
+              />
+            </div>
+            <label className="mt-3 flex cursor-pointer items-center gap-3 text-[12px] tracking-[0.15em] text-white/80">
+              <input
+                type="checkbox"
+                checked={settings.showFps}
+                onChange={(e) => updateSetting('showFps', e.target.checked)}
+                className="h-4 w-4 cursor-pointer accent-amber-400"
+              />
+              SHOW FPS COUNTER
+            </label>
+
+            <div className="mt-6 flex gap-3">
+              <Button
+                variant="outline"
+                onClick={() => setSettings(DEFAULT_SETTINGS)}
+                className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
+              >
+                RESET DEFAULTS
+              </Button>
+              <Button
+                onClick={() => setSettingsOpen(false)}
+                className="h-11 min-h-[44px] flex-1 cursor-pointer bg-amber-400 font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+              >
+                BACK
+              </Button>
+            </div>
+            <div className="mt-3 text-center text-[10px] tracking-widest text-white/35">
+              SETTINGS APPLY INSTANTLY AND ARE SAVED ON THIS DEVICE
+            </div>
           </div>
         </div>
       )}

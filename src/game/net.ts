@@ -39,6 +39,21 @@ export interface NetHitReport {
   h: boolean;
   by: string;
   byName: string;
+  /** PvP: target is a PLAYER id (not an enemy netId). */
+  tid?: string;
+  /** PvP: shooter position (for the victim's damage direction indicator). */
+  sx?: number;
+  sy?: number;
+  sz?: number;
+}
+
+export interface NetPkDmgMsg {
+  tid: string;
+  d: number;
+  kn: string;
+  sx: number;
+  sy: number;
+  sz: number;
 }
 
 export interface LobbyPlayer {
@@ -60,6 +75,8 @@ export interface NetEngineHandlers {
   onPlayerShot(m: { x: number; y: number; z: number }): void;
   onHostLeft(): void;
   onRestart(): void;
+  /** Host relays a PvP damage application to the victim. */
+  onPkDmg(m: NetPkDmgMsg): void;
 }
 
 interface JoinAck {
@@ -69,6 +86,7 @@ interface JoinAck {
   id?: string;
   players?: LobbyPlayer[];
   started?: boolean;
+  bots?: boolean;
 }
 
 export class NetClient {
@@ -80,7 +98,8 @@ export class NetClient {
   connected = false;
 
   // lobby-level callbacks (React)
-  onLobby: (players: LobbyPlayer[]) => void = () => undefined;
+  onLobby: (players: LobbyPlayer[], bots?: boolean) => void = () => undefined;
+  onBots: (bots: boolean) => void = () => undefined;
   onPromoted: (isHost: boolean) => void = () => undefined;
   onStart: () => void = () => undefined;
   onDisbanded: () => void = () => undefined;
@@ -114,9 +133,11 @@ export class NetClient {
         this.pendingJoin = null;
       }
     });
-    this.socket.on('mp:players', (m: { players: LobbyPlayer[] }) => {
-      this.onLobby(m.players);
+    this.socket.on('mp:players', (m: { players: LobbyPlayer[]; bots?: boolean }) => {
+      this.onLobby(m.players, m.bots);
+      if (typeof m.bots === 'boolean') this.onBots(m.bots);
     });
+    this.socket.on('mp:bots', (m: { bots: boolean }) => this.onBots(!!m.bots));
     this.socket.on('mp:host', (m: { id: string }) => {
       this.isHost = m.id === this.id;
       this.onPromoted(this.isHost);
@@ -145,6 +166,7 @@ export class NetClient {
     this.socket.on('p:shot', (m: { x: number; y: number; z: number }) =>
       this.engine?.onPlayerShot(m)
     );
+    this.socket.on('p:pkdmg', (m: NetPkDmgMsg) => this.engine?.onPkDmg(m));
   }
 
   /** Wait until the gateway socket is connected (with timeout). */
@@ -167,15 +189,15 @@ export class NetClient {
     });
   }
 
-  create(name: string): Promise<JoinAck> {
-    return this.joinOp('mp:create', name, '');
+  create(name: string, bots = true): Promise<JoinAck> {
+    return this.joinOp('mp:create', name, '', bots);
   }
 
   join(code: string, name: string): Promise<JoinAck> {
     return this.joinOp('mp:join', name, code);
   }
 
-  private joinOp(ev: string, name: string, code: string): Promise<JoinAck> {
+  private joinOp(ev: string, name: string, code: string, bots = true): Promise<JoinAck> {
     return new Promise((resolve) => {
       const timer = window.setTimeout(() => {
         if (this.pendingJoin) {
@@ -193,7 +215,7 @@ export class NetClient {
         }
         resolve(ack);
       };
-      this.socket.emit(ev, { name, code });
+      this.socket.emit(ev, { name, code, bots });
     });
   }
 
@@ -212,6 +234,11 @@ export class NetClient {
 
   requestRestart() {
     this.socket.emit('mp:restart');
+  }
+
+  /** Host toggles the AI-bots room option (lobby only). */
+  setBots(bots: boolean) {
+    this.socket.emit('mp:bots', { bots });
   }
 
   leave() {
@@ -244,6 +271,16 @@ export class NetClient {
 
   sendHit(i: number, d: number, h: boolean, boss: boolean) {
     this.socket.emit('p:hit', { i, d, h, boss });
+  }
+
+  /** PvP: report a hit on another PLAYER (host validates & applies). */
+  sendPlayerHit(tid: string, d: number, h: boolean, sx: number, sy: number, sz: number) {
+    this.socket.emit('p:hit', { tid, d, h, sx, sy, sz });
+  }
+
+  /** Host → victim: apply validated PvP damage. */
+  sendPkDmg(m: NetPkDmgMsg) {
+    this.socket.emit('p:pkdmg', m);
   }
 
   sendTake(pid: string) {

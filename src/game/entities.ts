@@ -1407,11 +1407,13 @@ export class RemoteBoss extends Boss {
   }
 }
 
-/** A squad mate rendered from network state (friendly operator + nameplate). */
+/** A squad mate (or PvP opponent) rendered from network state + nameplate. */
 export class RemotePlayer {
   readonly id: string;
   name: string;
   isHost: boolean;
+  /** PvP mode (no bots): nameplate turns hostile red. */
+  hostile = false;
   alive = true;
   hp = 100;
   kills = 0;
@@ -1519,17 +1521,29 @@ export class RemotePlayer {
     ctx.clearRect(0, 0, 256, 64);
     ctx.font = 'bold 26px monospace';
     ctx.textAlign = 'center';
+    const nameColor = this.hostile ? '#ff8a76' : '#7df29b';
     ctx.fillStyle = 'rgba(0,0,0,0.55)';
     ctx.fillText(this.name + (this.isHost ? ' ★' : ''), 129, 29);
-    ctx.fillStyle = '#7df29b';
+    ctx.fillStyle = nameColor;
     ctx.fillText(this.name + (this.isHost ? ' ★' : ''), 128, 28);
     // hp bar
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
     ctx.fillRect(64, 40, 128, 9);
-    ctx.fillStyle = this.hp > 40 ? '#7df29b' : '#ff5a4a';
+    if (this.hostile) {
+      ctx.fillStyle = '#ff5a4a';
+    } else {
+      ctx.fillStyle = this.hp > 40 ? '#7df29b' : '#ff5a4a';
+    }
     ctx.fillRect(66, 42, Math.max(0, Math.min(1, this.hp / 100)) * 124, 5);
     this.plateTex.needsUpdate = true;
     this.lastHpDrawn = this.hp;
+  }
+
+  /** Switch friendly/hostile nameplate styling (PvP mode). */
+  setHostile(h: boolean) {
+    if (this.hostile === h) return;
+    this.hostile = h;
+    this.drawPlate();
   }
 
   applyState(s: NetPlayerState) {

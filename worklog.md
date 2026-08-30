@@ -43,3 +43,26 @@ Stage Summary:
 - Multiplayer co-op: AI enemies by default; "MULTIPLAYER" menu -> create squad (generate code) or join with code -> host starts -> shared open-world operation with synced enemies, shots, kills, pickups, squad HUD.
 - Artifacts: src/game/{entities,net,engine}.ts (modified), src/game/net.ts (new), mini-services/game-server/{package.json,index.ts} (new), src/components/game/GameShell.tsx (menu/lobby/HUD).
 - Controls unchanged: WASD move, Space jump, Shift sprint, C crouch, R reload, RIGHT mouse = fire, LEFT mouse = aim, ESC pause, M mute. Solo death -> restart with new enemy variant; MP death -> auto redeploy.
+
+---
+Task ID: 3
+Agent: main (Z.ai Code)
+Task: User-requested multiplayer/UX overhaul — username gate, bots-or-no-bots server option, LMB fire / RMB aim swap, per-player name floats (PvP-aware), same-network no-database play, full settings menu with graphics options
+
+Work Log:
+- Swapped mouse mapping in src/game/engine.ts: LEFT mouse = fire (full-auto), RIGHT mouse = aim (ADS); updated onMouseDown/onMouseUp, file header, and all UI control hints (main menu grid + HUD "LMB FIRE · RMB AIM").
+- Added GameSettings system: engine.ts exports GameSettings/DEFAULT_SETTINGS/QualityPreset + Game.applySettings() (live-applies sensitivity, invert Y, FOV via baseFov replacing hardcoded BASE/ADS/SPRINT FOV constants, master volume, pixel-ratio presets low/med/high/ultra, shadows toggle, shadow map size, render distance -> world fog + camera.far). audio.ts gained setVolume/getVolume/applyGain; world.ts gained applyGraphics() (sun.castShadow toggle + shadowmap realloc + Fog near/far).
+- Full SETTINGS modal in GameShell.tsx (openable from main menu AND pause menu): mouse sensitivity, invert Y, FOV 60-110, master volume, quality presets LOW/MEDIUM/HIGH/ULTRA, sun shadows toggle, render distance 120-380m, show-FPS toggle, reset defaults; persisted to localStorage sandstorm_settings_v1 and live-applied on every change. HUD gained fps counter (engine computes smoothed FPS in HudSnapshot) rendered when enabled.
+- Username (callsign) gate: CREATE and JOIN both blocked with "ENTER A CALLSIGN BEFORE CREATING A SERVER / BEFORE JOINING" when empty; callsign persisted (sandstorm_callsign) and prefilled after reload — page reload returns to menu, user re-enters/reconfirms name and re-joins with code (verified).
+- Bots-or-no-bots server option: game-server Room.bots (default true), mp:create passes bots, new mp:bots host-only toggle event (lobby, pre-start), JoinAck + mp:players payload carry bots; GameShell shows WITH BOTS / NO BOTS selector on the CREATE SERVER card (NO BOTS => "PVP ENABLED — NO AI HOSTILES") and a MATCH TYPE row in the lobby (host TOGGLE, client "SET BY HOST"), synced live to all clients (verified in 2 tabs).
+- NO BOTS = PvP mode in engine: botsActive getter (solo always bots, MP honors room flag) guards spawnInitialEnemies + respawn queue + boss scheduling; onPlayerFire raycasts remote players (head/torso/hip spheres, 30/60 dmg) — clients report via sendPlayerHit (p:hit {tid,sx,sy,sz}) to host, host applies to itself or relays sendPkDmg (p:pkdmg, hostRelay'd) to the victim client which applies damage/direction in onNetPkDmg; verified both directions + kill -> auto redeploy in live 2-tab session.
+- Name floats: RemotePlayer nameplate (canvas sprite, name + HP bar, drawn above head) now PvP-aware via setHostile() — friendly green vs hostile red, applied in onNetPlayersState from pvpActive.
+- Same-network positioning: multiplayer labeled "Squad up on the same network... rooms live in memory on the match host — no accounts, no database"; socket.io room relay (mini-services/game-server :3003 via gateway XTransformPort) is in-memory only, no Prisma/DB involved; reload => disconnect => re-join with callsign+code.
+- Browser-verified end-to-end (agent-browser through gateway :81, 2 tabs): settings live-apply (fov 90 -> baseFov/camera.far 325, ultra pixel ratio, localStorage persist), both callsign gates error correctly, NO BOTS create -> lobby "NO BOTS — PVP" -> host/client toggle sync both ways -> start -> enemies 0 + pvp true on both, PvP damage host->client (100->60) and client->host (100->75), lethal hit -> death -> 4s redeploy -> hp 100, WITH BOTS room -> 6 enemies host-side + 6 mirrored client-side + remote nameplates (Alpha/Bravo, friendly), solo deploy -> 6 AI enemies -> LMB burst killed pinned grunt (kills=1, ammo drain), reload -> fresh menu with preserved callsign + cleared code, FPS counter visible in HUD ("20 FPS"), lint + tsc clean, no runtime errors.
+
+Stage Summary:
+- Controls now standard: LEFT = fire, RIGHT = aim (ADS). All hints updated.
+- Multiplayer: username required before create AND join; WITH BOTS / NO BOTS at server creation (no bots => PvP); lobby match-type toggle synced live; same-network in-memory rooms only — no database; reload => re-enter callsign + code to rejoin.
+- New settings menu (menu + pause) with full graphics options (quality presets, shadows, render distance, FOV, FPS counter), audio, sensitivity, invert Y — all persisted and applied instantly.
+- Name floats above every remote player (green friendly / red hostile).
+- Artifacts modified: src/game/{engine,net,world,audio,entities}.ts, src/components/game/GameShell.tsx, mini-services/game-server/index.ts.

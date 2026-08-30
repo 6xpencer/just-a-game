@@ -26,6 +26,8 @@ interface Room {
   code: string;
   players: Map<string, Player>;
   started: boolean;
+  /** AI bots enabled (default). When off, the match is PvP. */
+  bots: boolean;
 }
 
 const rooms = new Map<string, Room>();
@@ -55,6 +57,8 @@ function playersPayload(room: Room) {
       name: p.name,
       host: p.host,
     })),
+    bots: room.bots,
+    started: room.started,
   };
 }
 
@@ -99,10 +103,10 @@ io.on('connection', (socket) => {
 
   // ------------------------------------------------------------ lobby
 
-  socket.on('mp:create', (msg?: { name?: string }) => {
+  socket.on('mp:create', (msg?: { name?: string; bots?: boolean }) => {
     leaveRoom();
     const code = genCode();
-    const r: Room = { code, players: new Map(), started: false };
+    const r: Room = { code, players: new Map(), started: false, bots: msg?.bots !== false };
     rooms.set(code, r);
     r.players.set(socket.id, {
       id: socket.id,
@@ -117,6 +121,7 @@ io.on('connection', (socket) => {
       code,
       id: socket.id,
       players: playersPayload(r).players,
+      bots: r.bots,
       started: false,
     });
   });
@@ -146,6 +151,7 @@ io.on('connection', (socket) => {
       code: c,
       id: socket.id,
       players: playersPayload(r).players,
+      bots: r.bots,
       started: r.started,
     });
     io.to(c).emit('mp:players', playersPayload(r));
@@ -167,6 +173,16 @@ io.on('connection', (socket) => {
     if (!r) return;
     const me = r.players.get(socket.id);
     if (me?.host && r.started) socket.to(r.code).emit('mp:restart');
+  });
+
+  // host toggles the AI-bots option from the lobby
+  socket.on('mp:bots', (msg?: { bots?: boolean }) => {
+    const r = inRoom();
+    if (!r) return;
+    const me = r.players.get(socket.id);
+    if (!me?.host || r.started) return;
+    r.bots = !!msg?.bots;
+    io.to(r.code).emit('mp:bots', { bots: r.bots });
   });
 
   socket.on('mp:leave', () => leaveRoom());
@@ -195,6 +211,7 @@ io.on('connection', (socket) => {
   hostRelay('e:die');
   hostRelay('pk:spawn');
   hostRelay('pk:gone');
+  hostRelay('p:pkdmg');
 
   // clients → host: hit reports + pickup requests
   socket.on('p:hit', (m: unknown) => {

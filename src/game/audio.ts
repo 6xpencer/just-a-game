@@ -11,6 +11,7 @@ export class SoundEngine {
   private windSource: AudioBufferSourceNode | null = null;
   private windGain: GainNode | null = null;
   private muted = false;
+  private volume = 0.55;
 
   /** Must be called from a user gesture (click). */
   init() {
@@ -23,7 +24,7 @@ export class SoundEngine {
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     this.ctx = new Ctor();
     this.master = this.ctx.createGain();
-    this.master.gain.value = 0.55;
+    this.master.gain.value = this.muted ? 0 : this.volume;
     this.master.connect(this.ctx.destination);
 
     // Pre-render 2s of white noise, reused everywhere.
@@ -38,7 +39,21 @@ export class SoundEngine {
 
   setMuted(m: boolean) {
     this.muted = m;
-    if (this.master) this.master.gain.value = m ? 0 : 0.55;
+    this.applyGain();
+  }
+
+  /** Master volume 0..1 (settings slider). */
+  setVolume(v: number) {
+    this.volume = Math.max(0, Math.min(1, v));
+    this.applyGain();
+  }
+
+  getVolume(): number {
+    return this.volume;
+  }
+
+  private applyGain() {
+    if (this.master) this.master.gain.value = this.muted ? 0 : this.volume;
   }
 
   suspend() {
