@@ -136,3 +136,22 @@ Stage Summary:
 - Team matches have a host-set time limit (5/10/15 min) shown in the header next to RED-vs-BLUE total-kill scores; at 0:00 the higher score wins (VICTORY/DEFEAT/DRAW screen with final scoreboard), then PLAY AGAIN or BACK TO LOBBY for everyone.
 - Main menu is a wide horizontal card that fits the viewport without scrolling.
 - Artifacts: src/game/{engine,net,entities}.ts, src/components/game/GameShell.tsx, mini-services/game-server/index.ts.
+
+---
+Task ID: 7
+Agent: main (Z.ai Code)
+Task: (a) Remove the floating Next.js dev icon; (b) guarantee deployed app files are read-only; (c) block accidental Ctrl+W tab-close during play while keeping Ctrl/W game functions — fullscreen + keyboard lock, ESC = minimize/pause
+
+Work Log:
+- next.config.ts: added `devIndicators: false` (removes the floating Next.js DevTools icon) and `productionBrowserSourceMaps: false` (deploy hardening — no source maps shipped; with existing `output: "standalone"` the deployed server serves minified, cache-immutable chunks and never writes to disk at runtime; verified API route + mini-services/game-server have zero fs writes; all persistence is per-browser localStorage).
+- src/game/engine.ts: added immersive mode (fullscreen + Keyboard Lock API):
+  - `enterImmersive()` — requests fullscreen on the game container, then `navigator.keyboard.lock()` (Chromium) which captures browser-reserved shortcuts (Ctrl+W / Ctrl+T / Ctrl+N) while STILL delivering keydown/keyup to the game, so W-move and Ctrl inputs keep working.
+  - Hooked into `requestLock()` — the single funnel every deploy path already uses (startGame, restart, resume, startMultiplayer, CLICK TO ENGAGE overlay), so solo + multiplayer + redeploy all arm immersive mode from a user gesture.
+  - ESC handling in onKeyDown: while playing → pause + `dropImmersive()` (exit fullscreen + keyboard unlock + pointer unlock) = the requested "minimize" escape hatch; on dead/paused/ended screens ESC just drops fullscreen. Browser safety net (hold-ESC force exit) covered by a new `fullscreenchange` listener that pauses the match if fullscreen is lost mid-play.
+  - `leaveToMenu()` and `dispose()` now call `dropImmersive()` — never leave a player stuck in locked fullscreen.
+- GameShell.tsx: menu footer hint updated to "DEPLOY GOES FULLSCREEN — CTRL+W IS LOCKED OUT · ESC = MINIMIZE / PAUSE · M MUTES".
+- Verified with agent-browser: DEPLOY SOLO → loadout → ARM UP → `document.fullscreenElement` = ON, world renders fullscreen; ESC → fullscreen exited + PAUSED menu; RESUME → fullscreen re-engaged, phase=playing; lint clean; no console/page errors; dev server healthy.
+
+Stage Summary:
+- Floating Next.js icon gone; deployed (standalone production) build is immutable/read-only with no runtime file writes.
+- In combat, accidental Ctrl+W can no longer close the tab (keyboard lock in fullscreen), game controls unaffected, and ESC is the only way out (pause + windowed). Fullscreen auto re-engages on RESUME/redeploy.

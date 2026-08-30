@@ -1312,7 +1312,7 @@ export default function GameShell() {
                   </Button>
                 </div>
                 <div className="mt-2.5 text-center text-[10px] tracking-[0.25em] text-white/35">
-                  CLICK DEPLOY TO LOCK CURSOR · ESC PAUSES · M MUTES
+                  DEPLOY GOES FULLSCREEN — CTRL+W IS LOCKED OUT · ESC = MINIMIZE / PAUSE · M MUTES
                 </div>
               </div>
             </div>

@@ -298,6 +298,9 @@ export class Game {
   private hudAccum = 0;
   private disposed = false;
 
+  // immersive mode: fullscreen + keyboard lock (Ctrl+W can't close the tab mid-fight)
+  private immersive = false;
+
   private tmpV1 = new THREE.Vector3();
   private tmpV2 = new THREE.Vector3();
   private tmpQ = new THREE.Quaternion();
@@ -367,6 +370,18 @@ export class Game {
     if (e.code === 'Tab') {
       e.preventDefault();
       this.scoreboardOpen = true; // hold TAB for the team scoreboard
+    }
+    if (e.code === 'Escape') {
+      if (this.phase === 'playing') {
+        // ESC = "minimize": leave immersive fullscreen, pause the fight.
+        // While keyboard-locked ESC never reaches the browser, so this is
+        // the ONLY way out of a live match (accidental Ctrl+W is captured).
+        this.setPhase('paused');
+        this.dropImmersive();
+        return;
+      }
+      // death / pause / result screens: ESC just drops fullscreen if armed
+      if (this.immersive) this.dropImmersive();
     }
     this.keys.add(e.code);
     if (e.code === 'KeyR') this.reloadQueued = true;
@@ -442,8 +457,70 @@ export class Game {
     window.addEventListener('wheel', this.onWheel, { passive: true });
     window.addEventListener('contextmenu', this.onContext);
     document.addEventListener('pointerlockchange', this.onPointerLockChange);
+    document.addEventListener('fullscreenchange', this.onFullscreenChange);
     window.addEventListener('blur', this.onWindowBlur);
     window.addEventListener('resize', this.onResizeEvt);
+  }
+
+  private onFullscreenChange = () => {
+    // user force-exited fullscreen (held ESC / F11) — treat like ESC: pause
+    if (!document.fullscreenElement && this.immersive) {
+      this.immersive = false;
+      this.unlockKeyboard();
+      if (this.phase === 'playing') this.setPhase('paused');
+    }
+  };
+
+  // --------------------------------------------------- immersive fullscreen
+
+  private keyboardApi(): { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void } | null {
+    const kb = (navigator as Navigator & { keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void } }).keyboard;
+    return kb ?? null;
+  }
+
+  private unlockKeyboard() {
+    try {
+      this.keyboardApi()?.unlock?.();
+    } catch {
+      /* not locked / unsupported */
+    }
+  }
+
+  /**
+   * Go fullscreen + lock the keyboard. While active the browser reserves NO
+   * shortcuts — Ctrl+W / Ctrl+T etc. are delivered to the game as plain
+   * keydown/keyup (W runs, Ctrl still works) and can no longer close or
+   * navigate the tab. Only ESC (handled above) or holding ESC force-exits.
+   * Needs a user gesture (deploy / resume / click-to-engage); silently no-ops
+   * when already immersive or when the browser refuses.
+   */
+  private async enterImmersive(): Promise<void> {
+    if (this.immersive && document.fullscreenElement) return;
+    try {
+      if (!document.fullscreenElement && this.container.requestFullscreen) {
+        await this.container.requestFullscreen();
+      }
+    } catch {
+      /* denied — windowed play is still fine */
+    }
+    try {
+      await this.keyboardApi()?.lock?.(); // Chromium only; others stay windowed-safe
+    } catch {
+      /* keyboard lock unsupported (Firefox / Safari) */
+    }
+    this.immersive = true;
+  }
+
+  /** Leave fullscreen + release the keyboard back to the browser (ESC / menu). */
+  private dropImmersive() {
+    this.immersive = false;
+    this.unlockKeyboard();
+    if (this.isLocked() && document.pointerLockElement) document.exitPointerLock();
+    try {
+      if (document.fullscreenElement) void document.exitFullscreen();
+    } catch {
+      /* already leaving */
+    }
   }
 
   private isLocked(): boolean {
@@ -521,6 +598,7 @@ export class Game {
 
   /** Leave the squad and fall back to the main menu. */
   leaveToMenu() {
+    this.dropImmersive();
     if (this.net) {
       this.net.disconnect();
       this.net = null;
@@ -568,6 +646,9 @@ export class Game {
   }
 
   requestLock() {
+    // every deploy / resume / re-engage funnels through here, so this is the
+    // single point where immersive fullscreen + keyboard lock gets armed
+    void this.enterImmersive();
     if (!this.isLocked()) {
       const el = this.renderer.domElement;
       const p = el.requestPointerLock() as unknown as Promise<void> | undefined;
@@ -2468,6 +2549,7 @@ export class Game {
   dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    this.dropImmersive(); // never leave the player stuck in locked fullscreen
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('mousedown', this.onMouseDown);
@@ -2476,6 +2558,7 @@ export class Game {
     window.removeEventListener('wheel', this.onWheel);
     window.removeEventListener('contextmenu', this.onContext);
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
+    document.removeEventListener('fullscreenchange', this.onFullscreenChange);
     window.removeEventListener('blur', this.onWindowBlur);
     window.removeEventListener('resize', this.onResizeEvt);
     this.sfx.dispose();

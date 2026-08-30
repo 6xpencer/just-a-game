@@ -1,0 +1,2002 @@
+     1→'use client';
+     2→
+     3→/**
+     4→ * OPERATION SANDSTORM — React shell.
+     5→ * Mounts the three.js engine and renders a CoD MW-style HUD:
+     6→ * compass strip, minimap, kill feed, boss bar, damage indicators,
+     7→ * start / pause / death screens.
+     8→ */
+     9→import { useCallback, useEffect, useRef, useState } from 'react';
+    10→import { Button } from '@/components/ui/button';
+    11→import { Input } from '@/components/ui/input';
+    12→import {
+    13→  Game,
+    14→  DEFAULT_SETTINGS,
+    15→  type DeathStats,
+    16→  type GamePhase,
+    17→  type GameSettings,
+    18→  type HudSnapshot,
+    19→  type MatchResult,
+    20→  type QualityPreset,
+    21→  type RadarDot,
+    22→  type TeamSide,
+    23→} from '@/game/engine';
+    24→import { WEAPON_SPECS, type WeaponSpec } from '@/game/weapon';
+    25→import { NetClient, type LobbyPlayer, type ScoreRow, type TeamSize } from '@/game/net';
+    26→
+    27→interface FeedItem {
+    28→  id: number;
+    29→  text: string;
+    30→  head: boolean;
+    31→}
+    32→interface DmgMark {
+    33→  id: number;
+    34→  angle: number;
+    35→}
+    36→interface Pip {
+    37→  id: number;
+    38→  angle: number;
+    39→  big: boolean;
+    40→}
+    41→interface Msg {
+    42→  id: number;
+    43→  text: string;
+    44→  sub: string;
+    45→}
+    46→
+    47→const COMPASS_PX = 3;
+    48→const RADAR_RANGE = 50;
+    49→
+    50→let uid = 1;
+    51→const nextId = () => uid++;
+    52→
+    53→function fmtTime(t: number): string {
+    54→  const m = Math.floor(t / 60);
+    55→  const s = Math.floor(t % 60);
+    56→  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    57→}
+    58→
+    59→const COMPASS_LABELS: Record<number, string> = {
+    60→  0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW',
+    61→};
+    62→
+    63→const MATCH_LENGTHS = [
+    64→  { s: 300, label: '5 MIN' },
+    65→  { s: 600, label: '10 MIN' },
+    66→  { s: 900, label: '15 MIN' },
+    67→];
+    68→
+    69→// ------------------------------------------------------------------ compass
+    70→
+    71→function Compass({ hud, pips }: { hud: HudSnapshot; pips: Pip[] }) {
+    72→  const yaw = hud.yawDeg;
+    73→  const ticks: { deg: number; label?: string; major: boolean }[] = [];
+    74→  for (let d = 0; d < 360; d += 15) {
+    75→    ticks.push({ deg: d, label: COMPASS_LABELS[d], major: d % 45 === 0 });
+    76→  }
+    77→  return (
+    78→    <div className="relative h-12 w-[420px] max-w-[80vw] overflow-hidden">
+    79→      <div className="absolute inset-0 bg-gradient-to-r from-transparent via-black/45 to-transparent [mask-image:none]" />
+    80→      {ticks.map((t) => {
+    81→        const diff = ((t.deg - yaw + 540) % 360) - 180;
+    82→        if (Math.abs(diff) > 64) return null;
+    83→        const x = 210 + diff * COMPASS_PX;
+    84→        return (
+    85→          <div
+    86→            key={t.deg}
+    87→            className="absolute top-0 flex flex-col items-center"
+    88→            style={{ left: x, transform: 'translateX(-50%)', opacity: 1 - Math.abs(diff) / 80 }}
+    89→          >
+    90→            {t.label ? (
+    91→              <span className="text-[13px] font-bold tracking-widest text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
+    92→                {t.label}
+    93→              </span>
+    94→            ) : (
+    95→              <div className={`w-px ${t.major ? 'h-3 bg-white/80' : 'h-2 bg-white/40'}`} />
+    96→            )}
+    97→            {t.major && !t.label ? <div className="mt-0.5 h-1 w-1 rounded-full bg-white/50" /> : null}
+    98→          </div>
+    99→        );
+   100→      })}
+   101→      {pips.map((p) => {
+   102→        const diff = ((p.angle - yaw + 540) % 360) - 180;
+   103→        if (Math.abs(diff) > 64) return null;
+   104→        const x = 210 + diff * COMPASS_PX;
+   105→        return (
+   106→          <div
+   107→            key={p.id}
+   108→            className="absolute bottom-1 h-2 w-2 rounded-full"
+   109→            style={{
+   110→              left: x,
+   111→              transform: 'translateX(-50%)',
+   112→              background: p.big ? '#ff5a3c' : '#ffb03a',
+   113→              boxShadow: '0 0 6px rgba(255,90,60,0.9)',
+   114→            }}
+   115→          />
+   116→        );
+   117→      })}
+   118→      {/* center marker */}
+   119→      <div className="absolute left-1/2 top-0 h-5 w-0.5 -translate-x-1/2 bg-white shadow-[0_0_4px_rgba(0,0,0,0.8)]" />
+   120→      <div className="absolute left-1/2 top-5 h-2 w-2 -translate-x-1/2 rotate-45 border-b-2 border-r-2 border-white" />
+   121→    </div>
+   122→  );
+   123→}
+   124→
+   125→// ------------------------------------------------------------------ minimap
+   126→
+   127→function Minimap({ hud }: { hud: HudSnapshot }) {
+   128→  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+   129→
+   130→  useEffect(() => {
+   131→    const cv = canvasRef.current;
+   132→    if (!cv) return;
+   133→    const ctx = cv.getContext('2d');
+   134→    if (!ctx) return;
+   135→    const S = 150;
+   136→    const c = S / 2;
+   137→    const scale = (S / 2 - 8) / RADAR_RANGE;
+   138→    ctx.clearRect(0, 0, S, S);
+   139→
+   140→    // background
+   141→    ctx.save();
+   142→    ctx.beginPath();
+   143→    ctx.arc(c, c, c - 2, 0, Math.PI * 2);
+   144→    ctx.fillStyle = 'rgba(10,14,8,0.72)';
+   145→    ctx.fill();
+   146→    ctx.clip();
+   147→
+   148→    // grid
+   149→    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+   150→    ctx.lineWidth = 1;
+   151→    for (let g = -2; g <= 2; g++) {
+   152→      const off = g * 20 * scale;
+   153→      ctx.beginPath();
+   154→      ctx.moveTo(c + off, 0);
+   155→      ctx.lineTo(c + off, S);
+   156→      ctx.stroke();
+   157→      ctx.beginPath();
+   158→      ctx.moveTo(0, c + off);
+   159→      ctx.lineTo(S, c + off);
+   160→      ctx.stroke();
+   161→    }
+   162→
+   163→    const dotColor: Record<RadarDot['kind'], string> = {
+   164→      grunt: '#ff4d3d',
+   165→      heavy: '#ff8c1a',
+   166→      sniper: '#ff2d78',
+   167→      boss: '#ff3b1f',
+   168→      ammo: '#e8c74a',
+   169→      health: '#4fd06a',
+   170→      ally: '#57d977',
+   171→    };
+   172→
+   173→    for (const d of hud.radar) {
+   174→      const x = c + d.dx * scale;
+   175→      const y = c + d.dz * scale;
+   176→      const isBoss = d.kind === 'boss';
+   177→      const isItem = d.kind === 'ammo' || d.kind === 'health';
+   178→      const clampedX = Math.max(6, Math.min(S - 6, x));
+   179→      const clampedY = Math.max(6, Math.min(S - 6, y));
+   180→      ctx.beginPath();
+   181→      if (isBoss) {
+   182→        ctx.arc(clampedX, clampedY, 6, 0, Math.PI * 2);
+   183→        ctx.fillStyle = dotColor[d.kind];
+   184→        ctx.fill();
+   185→        ctx.strokeStyle = '#fff';
+   186→        ctx.lineWidth = 1.5;
+   187→        ctx.stroke();
+   188→      } else if (isItem) {
+   189→        ctx.rect(clampedX - 3, clampedY - 3, 6, 6);
+   190→        ctx.fillStyle = dotColor[d.kind];
+   191→        ctx.fill();
+   192→      } else {
+   193→        ctx.arc(clampedX, clampedY, 3.2, 0, Math.PI * 2);
+   194→        ctx.fillStyle = dotColor[d.kind];
+   195→        ctx.fill();
+   196→      }
+   197→    }
+   198→
+   199→    // player arrow
+   200→    ctx.translate(c, c);
+   201→    ctx.rotate((hud.yawDeg * Math.PI) / 180);
+   202→    ctx.beginPath();
+   203→    ctx.moveTo(0, -7);
+   204→    ctx.lineTo(5, 6);
+   205→    ctx.lineTo(0, 3);
+   206→    ctx.lineTo(-5, 6);
+   207→    ctx.closePath();
+   208→    ctx.fillStyle = '#eaf6ff';
+   209→    ctx.fill();
+   210→    ctx.restore();
+   211→
+   212→    // rim
+   213→    ctx.beginPath();
+   214→    ctx.arc(c, c, c - 2, 0, Math.PI * 2);
+   215→    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+   216→    ctx.lineWidth = 1.5;
+   217→    ctx.stroke();
+   218→
+   219→    // N marker
+   220→    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+   221→    ctx.font = 'bold 10px monospace';
+   222→    ctx.textAlign = 'center';
+   223→    ctx.fillText('N', c, 10);
+   224→  }, [hud]);
+   225→
+   226→  return <canvas ref={canvasRef} width={150} height={150} className="drop-shadow-[0_2px_8px_rgba(0,0,0,0.6)]" />;
+   227→}
+   228→
+   229→// ---------------------------------------------------------------- crosshair
+   230→
+   231→function Crosshair({ hud }: { hud: HudSnapshot }) {
+   232→  if (hud.ads || hud.sprint) return null;
+   233→  const gap = Math.max(3, Math.min(40, hud.crosshairGap));
+   234→  const line = 'absolute bg-white/90 shadow-[0_0_2px_rgba(0,0,0,0.9)]';
+   235→  return (
+   236→    <div className="pointer-events-none absolute left-1/2 top-1/2 h-10 w-10 -translate-x-1/2 -translate-y-1/2">
+   237→      <div className={line} style={{ left: '50%', top: `${10 - gap}px`, width: 2, height: 8, transform: 'translateX(-50%)' }} />
+   238→      <div className={line} style={{ left: '50%', top: `${18 + gap}px`, width: 2, height: 8, transform: 'translateX(-50%)' }} />
+   239→      <div className={line} style={{ top: '50%', left: `${10 - gap}px`, height: 2, width: 8, transform: 'translateY(-50%)' }} />
+   240→      <div className={line} style={{ top: '50%', left: `${18 + gap}px`, height: 2, width: 8, transform: 'translateY(-50%)' }} />
+   241→      <div className="absolute left-1/2 top-1/2 h-[3px] w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/95 shadow-[0_0_2px_rgba(0,0,0,0.9)]" />
+   242→    </div>
+   243→  );
+   244→}
+   245→
+   246→function Hitmarker({ marker }: { marker: { id: number; head: boolean; kill: boolean } | null }) {
+   247→  if (!marker) return null;
+   248→  const color = marker.kill ? '#ff4a3d' : '#ffffff';
+   249→  const arm = (rot: number) => (
+   250→    <div
+   251→      className="absolute left-1/2 top-1/2 h-[2px] w-3.5 origin-left"
+   252→      style={{ background: color, transform: `rotate(${rot}deg) translate(6px, -1px)` }}
+   253→    />
+   254→  );
+   255→  return (
+   256→    <div key={marker.id} className="hitmarker-anim pointer-events-none absolute left-1/2 top-1/2 h-10 w-10 -translate-x-1/2 -translate-y-1/2">
+   257→      {arm(45)}
+   258→      {arm(135)}
+   259→      {arm(225)}
+   260→      {arm(315)}
+   261→    </div>
+   262→  );
+   263→}
+   264→
+   265→// ------------------------------------------------------------- ADS reticle
+   266→
+   267→/** Clean red-dot reticle drawn over the world while aiming (the 3D sight
+   268→ *  tube is see-through — this guarantees a visible aiming point). */
+   269→function AdsReticle({ hud }: { hud: HudSnapshot }) {
+   270→  if (hud.scoped || hud.adsT <= 0.3 || hud.melee) return null;
+   271→  const opacity = Math.min(1, (hud.adsT - 0.3) / 0.35);
+   272→  return (
+   273→    <div
+   274→      className="pointer-events-none absolute left-1/2 top-1/2 h-20 w-20 -translate-x-1/2 -translate-y-1/2"
+   275→      style={{ opacity }}
+   276→    >
+   277→      <div className="absolute inset-0 rounded-full border border-red-400/30" />
+   278→      <div className="absolute left-1/2 top-1/2 h-[3px] w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-red-500 shadow-[0_0_7px_rgba(255,60,40,0.95)]" />
+   279→      <div className="absolute left-0 top-1/2 h-px w-3 -translate-y-1/2 bg-red-400/60" />
+   280→      <div className="absolute right-0 top-1/2 h-px w-3 -translate-y-1/2 bg-red-400/60" />
+   281→      <div className="absolute left-1/2 top-0 h-3 w-px -translate-x-1/2 bg-red-400/60" />
+   282→      <div className="absolute bottom-0 left-1/2 h-3 w-px -translate-x-1/2 bg-red-400/60" />
+   283→    </div>
+   284→  );
+   285→}
+   286→
+   287→/** Full-screen sniper scope: circular mask + crosshair + mil dots. */
+   288→function ScopeOverlay({ hud }: { hud: HudSnapshot }) {
+   289→  if (!hud.scoped) return null;
+   290→  const opacity = Math.min(1, (hud.adsT - 0.6) / 0.25);
+   291→  return (
+   292→    <div className="pointer-events-none absolute inset-0" style={{ opacity }}>
+   293→      <div
+   294→        className="absolute inset-0"
+   295→        style={{
+   296→          background:
+   297→            'radial-gradient(circle at 50% 50%, rgba(0,0,0,0) 0px, rgba(0,0,0,0) 36vh, rgba(2,3,2,0.98) 37vh)',
+   298→        }}
+   299→      />
+   300→      {/* ring edge */}
+   301→      <div
+   302→        className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-black/90"
+   303→        style={{ width: '74vh', height: '74vh' }}
+   304→      />
+   305→      {/* crosshair */}
+   306→      <div className="absolute left-0 top-1/2 h-px w-full bg-black/70" />
+   307→      <div className="absolute left-1/2 top-0 h-full w-px bg-black/70" />
+   308→      {/* mil dots */}
+   309→      {[-120, -80, -40, 40, 80, 120].map((o) => (
+   310→        <div key={`v${o}`} className="absolute left-1/2 top-1/2 h-[3px] w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-black/80" style={{ transform: `translate(-50%, calc(-50% + ${o}px))` }} />
+   311→      ))}
+   312→      {[-120, -80, -40, 40, 80, 120].map((o) => (
+   313→        <div key={`h${o}`} className="absolute left-1/2 top-1/2 h-[3px] w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-black/80" style={{ transform: `translate(calc(-50% + ${o}px), -50%)` }} />
+   314→      ))}
+   315→      {/* center chevron */}
+   316→      <div className="absolute left-1/2 top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rotate-45 border-t-2 border-r-2 border-red-600/90" />
+   317→    </div>
+   318→  );
+   319→}
+   320→
+   321→// --------------------------------------------------------------- loadout UI
+   322→
+   323→function StatBar({ label, value, max, unit }: { label: string; value: number; max: number; unit?: string }) {
+   324→  const pct = Math.max(4, Math.min(100, (value / max) * 100));
+   325→  return (
+   326→    <div>
+   327→      <div className="flex justify-between text-[9px] tracking-[0.2em] text-white/45">
+   328→        <span>{label}</span>
+   329→        <span className="text-white/75">
+   330→          {value}
+   331→          {unit ?? ''}
+   332→        </span>
+   333→      </div>
+   334→      <div className="mt-0.5 h-1 w-full overflow-hidden rounded-sm bg-white/10">
+   335→        <div className="h-full bg-amber-400/80" style={{ width: `${pct}%` }} />
+   336→      </div>
+   337→    </div>
+   338→  );
+   339→}
+   340→
+   341→function WeaponCard({
+   342→  spec,
+   343→  selected,
+   344→  onPick,
+   345→}: {
+   346→  spec: WeaponSpec;
+   347→  selected: boolean;
+   348→  onPick: () => void;
+   349→}) {
+   350→  const effectColor =
+   351→    spec.effect === 'burn'
+   352→      ? 'text-orange-300 border-orange-400/40 bg-orange-950/40'
+   353→      : spec.effect === 'explosive'
+   354→        ? 'text-red-300 border-red-400/40 bg-red-950/40'
+   355→        : spec.effect === 'pierce'
+   356→          ? 'text-sky-300 border-sky-400/40 bg-sky-950/40'
+   357→          : 'text-white/50 border-white/10 bg-white/[0.04]';
+   358→  return (
+   359→    <button
+   360→      type="button"
+   361→      onClick={onPick}
+   362→      className={`cursor-pointer rounded-md border p-3 text-left transition-colors ${
+   363→        selected
+   364→          ? 'border-amber-400 bg-amber-400/10 shadow-[0_0_18px_rgba(251,191,36,0.15)]'
+   365→          : 'border-white/10 bg-white/[0.03] hover:border-white/30 hover:bg-white/[0.06]'
+   366→      }`}
+   367→    >
+   368→      <div className="flex items-start justify-between gap-2">
+   369→        <div>
+   370→          <div className={`text-[13px] font-black tracking-wider ${selected ? 'text-amber-200' : 'text-white'}`}>
+   371→            {spec.name}
+   372→          </div>
+   373→          <div className="text-[9px] tracking-[0.25em] text-white/40">{spec.cls}</div>
+   374→        </div>
+   375→        <span className={`rounded border px-1.5 py-0.5 text-[9px] font-bold tracking-widest ${effectColor}`}>
+   376→          {spec.mode.toUpperCase()}
+   377→        </span>
+   378→      </div>
+   379→      <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1">
+   380→        <StatBar label="DAMAGE" value={spec.damage} max={130} />
+   381→        <StatBar label="RPM" value={spec.rpm} max={950} />
+   382→        <StatBar label="MAG" value={spec.magSize} max={100} />
+   383→        <StatBar label="RANGE" value={Math.round(spec.zoom * 3)} max={180} />
+   384→      </div>
+   385→      <div className="mt-2 text-[10px] leading-snug text-white/55">{spec.effectDesc}</div>
+   386→    </button>
+   387→  );
+   388→}
+   389→
+   390→function LoadoutPicker({
+   391→  selectedId,
+   392→  onPick,
+   393→  compact,
+   394→}: {
+   395→  selectedId: string;
+   396→  onPick: (id: string) => void;
+   397→  compact?: boolean;
+   398→}) {
+   399→  if (compact) {
+   400→    return (
+   401→      <div className="grid grid-cols-4 gap-1.5">
+   402→        {WEAPON_SPECS.map((w) => (
+   403→          <button
+   404→            key={w.id}
+   405→            type="button"
+   406→            onClick={() => onPick(w.id)}
+   407→            className={`cursor-pointer rounded border px-1 py-1.5 text-[9px] font-bold tracking-wider transition-colors ${
+   408→              selectedId === w.id
+   409→                ? 'border-amber-400 bg-amber-400/15 text-amber-200'
+   410→                : 'border-white/10 bg-black/40 text-white/55 hover:border-white/30 hover:text-white'
+   411→            }`}
+   412→            title={`${w.cls} — ${w.effectDesc}`}
+   413→          >
+   414→            {w.name.split(' ')[0]}
+   415→          </button>
+   416→        ))}
+   417→      </div>
+   418→    );
+   419→  }
+   420→  return (
+   421→    <div className="grid gap-2.5 sm:grid-cols-2">
+   422→      {WEAPON_SPECS.map((w) => (
+   423→        <WeaponCard key={w.id} spec={w} selected={selectedId === w.id} onPick={() => onPick(w.id)} />
+   424→      ))}
+   425→    </div>
+   426→  );
+   427→}
+   428→
+   429→// --------------------------------------------------------------- scoreboard
+   430→
+   431→/** One team column of the kill scoreboard (TAB overlay + match results). */
+   432→function ScoreTeamColumn({
+   433→  side,
+   434→  rows,
+   435→  myId,
+   436→}: {
+   437→  side: TeamSide;
+   438→  rows: ScoreRow[];
+   439→  myId?: string;
+   440→}) {
+   441→  const sorted = rows
+   442→    .filter((r) => r.team === side)
+   443→    .sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || a.name.localeCompare(b.name));
+   444→  const accent = side === 'red' ? 'text-red-300' : 'text-sky-300';
+   445→  const bar = side === 'red' ? 'border-red-500/40' : 'border-sky-500/40';
+   446→  return (
+   447→    <div className={`flex-1 rounded-md border ${bar} bg-black/45 p-3`}>
+   448→      <div className={`mb-2 flex items-center justify-between text-[11px] font-black tracking-[0.3em] ${accent}`}>
+   449→        <span>{side.toUpperCase()} TEAM</span>
+   450→        <span className="tabular-nums text-white/60">{rows.filter((r) => r.team === side).reduce((s, r) => s + r.kills, 0)} KILLS</span>
+   451→      </div>
+   452→      <div className="mb-1 flex justify-between text-[9px] tracking-[0.25em] text-white/35">
+   453→        <span>OPERATOR</span>
+   454→        <span>
+   455→          <span className="mr-2 inline-block w-5 text-center">K</span>
+   456→          <span className="inline-block w-5 text-center">D</span>
+   457→        </span>
+   458→      </div>
+   459→      {sorted.length === 0 && (
+   460→        <div className="py-2 text-center text-[10px] tracking-widest text-white/30">NO OPERATORS</div>
+   461→      )}
+   462→      {sorted.map((r) => (
+   463→        <div
+   464→          key={r.id}
+   465→          className={`flex items-center justify-between border-b border-white/5 py-1 text-[12px] last:border-0 ${
+   466→            r.alive ? '' : 'opacity-40'
+   467→          }`}
+   468→        >
+   469→          <span className="truncate pr-2 font-bold tracking-wider text-white/90">
+   470→            {r.host ? <span className="mr-1 text-amber-300">★</span> : null}
+   471→            {r.name}
+   472→            {!r.alive ? <span className="ml-1.5 text-[8px] tracking-widest text-red-400/80">K.I.A.</span> : null}
+   473→            {r.bot ? <span className="ml-1.5 text-[8px] tracking-widest text-white/40">[BOT]</span> : null}
+   474→            {r.id === myId ? <span className="ml-1.5 text-[9px] tracking-widest text-emerald-300">(YOU)</span> : null}
+   475→          </span>
+   476→          <span className="tabular-nums text-white/80">
+   477→            <span className="mr-2 inline-block w-5 text-center font-bold">{r.kills}</span>
+   478→            <span className="inline-block w-5 text-center text-white/50">{r.deaths}</span>
+   479→          </span>
+   480→        </div>
+   481→      ))}
+   482→    </div>
+   483→  );
+   484→}
+   485→
+   486→/** Hold-TAB team scoreboard (like every arena shooter). */
+   487→function TabScoreboard({ hud, myId }: { hud: HudSnapshot; myId?: string }) {
+   488→  if (!hud.teamMode || !hud.scoreboardOpen) return null;
+   489→  return (
+   490→    <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/60 backdrop-blur-[2px]">
+   491→      <div className="w-[780px] max-w-[94vw] rounded-lg border border-white/15 bg-black/70 p-5 text-white shadow-2xl">
+   492→        <div className="flex items-center justify-between">
+   493→          <div>
+   494→            <div className="text-[10px] tracking-[0.4em] text-amber-300/90">TEAM DEATHMATCH</div>
+   495→            <div className="text-lg font-black tracking-[0.25em]">SQUAD {hud.squadCode}</div>
+   496→          </div>
+   497→          <div className="flex items-center gap-4">
+   498→            <div className="text-right">
+   499→              <div className="text-[9px] tracking-[0.3em] text-white/40">TIME LEFT</div>
+   500→              <div
+   501→                className={`text-xl font-black tabular-nums leading-none ${
+   502→                  hud.matchTime >= 0 && hud.matchTime <= 30 ? 'text-red-400' : 'text-white'
+   503→                }`}
+   504→              >
+   505→                {hud.matchTime >= 0 ? fmtTime(hud.matchTime) : '—'}
+   506→              </div>
+   507→            </div>
+   508→            <div className="text-center">
+   509→              <div className="text-[9px] tracking-[0.3em] text-white/40">SCORE</div>
+   510→              <div className="text-xl font-black tabular-nums leading-none">
+   511→                <span className="text-red-300">{hud.teamRed}</span>
+   512→                <span className="mx-1.5 text-white/40">:</span>
+   513→                <span className="text-sky-300">{hud.teamBlue}</span>
+   514→              </div>
+   515→            </div>
+   516→          </div>
+   517→        </div>
+   518→        <div className="mt-4 flex gap-3">
+   519→          <ScoreTeamColumn side="red" rows={hud.board} myId={myId} />
+   520→          <ScoreTeamColumn side="blue" rows={hud.board} myId={myId} />
+   521→        </div>
+   522→        <div className="mt-3 text-center text-[9px] tracking-[0.3em] text-white/35">
+   523→          RELEASE TAB TO RETURN TO THE FIGHT
+   524→        </div>
+   525→      </div>
+   526→    </div>
+   527→  );
+   528→}
+   529→
+   530→// ------------------------------------------------------------------- shell
+   531→
+   532→export default function GameShell() {
+   533→  const containerRef = useRef<HTMLDivElement | null>(null);
+   534→  const gameRef = useRef<Game | null>(null);
+   535→  const mountedRef = useRef(true);
+   536→
+   537→  const [phase, setPhase] = useState<GamePhase>('menu');
+   538→  const [hud, setHud] = useState<HudSnapshot | null>(null);
+   539→  const [feed, setFeed] = useState<FeedItem[]>([]);
+   540→  const [marker, setMarker] = useState<{ id: number; head: boolean; kill: boolean } | null>(null);
+   541→  const [dmgMarks, setDmgMarks] = useState<DmgMark[]>([]);
+   542→  const [pips, setPips] = useState<Pip[]>([]);
+   543→  const [msg, setMsg] = useState<Msg | null>(null);
+   544→  const [deathStats, setDeathStats] = useState<DeathStats | null>(null);
+   545→  const [best, setBest] = useState(0);
+   546→  const [muted, setMuted] = useState(false);
+   547→  const [matchEnd, setMatchEnd] = useState<MatchResult | null>(null);
+   548→
+   549→  // settings (persisted + live-applied to the engine)
+   550→  const [settings, setSettings] = useState<GameSettings>(DEFAULT_SETTINGS);
+   551→  const [settingsOpen, setSettingsOpen] = useState(false);
+   552→
+   553→  // loadout selection (persisted)
+   554→  const [loadoutId, setLoadoutId] = useState('m4a1');
+   555→
+   556→  // multiplayer lobby state
+   557→  const netRef = useRef<NetClient | null>(null);
+   558→  const isHostRef = useRef(false);
+   559→  const [screen, setScreen] = useState<'menu' | 'mp' | 'lobby' | 'loadout'>('menu');
+   560→  const [callsign, setCallsign] = useState(() => {
+   561→    try {
+   562→      const saved = localStorage.getItem('sandstorm_callsign');
+   563→      if (saved && saved.trim()) return saved;
+   564→    } catch {
+   565→      /* ssr / storage unavailable */
+   566→    }
+   567→    return `Operator-${Math.floor(100 + Math.random() * 900)}`;
+   568→  });
+   569→  const [joinCode, setJoinCode] = useState('');
+   570→  const [roomCode, setRoomCode] = useState('');
+   571→  const [lobbyPlayers, setLobbyPlayers] = useState<LobbyPlayer[]>([]);
+   572→  const [isHost, setIsHost] = useState(false);
+   573→  const [mpError, setMpError] = useState('');
+   574→  const [mpBusy, setMpBusy] = useState(false);
+   575→  const [copied, setCopied] = useState(false);
+   576→  const [bots, setBots] = useState(true);
+   577→  const botsRef = useRef(true);
+   578→  const [teamSize, setTeamSize] = useState<TeamSize>(2);
+   579→  const teamSizeRef = useRef<TeamSize>(2);
+   580→  const [matchLen, setMatchLen] = useState(600); // match time limit (seconds)
+   581→  const matchLenRef = useRef(600);
+   582→
+   583→  useEffect(() => {
+   584→    mountedRef.current = true;
+   585→    const el = containerRef.current;
+   586→    if (!el) return;
+   587→
+   588→    const game = new Game(el, {
+   589→      onHud: (h) => {
+   590→        if (mountedRef.current) setHud(h);
+   591→      },
+   592→      onPhase: (p) => {
+   593→        if (!mountedRef.current) return;
+   594→        setPhase(p);
+   595→        if (p === 'playing') setMatchEnd(null);
+   596→      },
+   597→      onMatchEnd: (r) => {
+   598→        if (mountedRef.current) setMatchEnd(r);
+   599→      },
+   600→      onHitmarker: (head, kill) => {
+   601→        if (!mountedRef.current) return;
+   602→        const m = { id: nextId(), head, kill };
+   603→        setMarker(m);
+   604→        window.setTimeout(() => {
+   605→          if (mountedRef.current) setMarker((cur) => (cur && cur.id === m.id ? null : cur));
+   606→        }, 240);
+   607→      },
+   608→      onKillFeed: (text, head) => {
+   609→        if (!mountedRef.current) return;
+   610→        const item = { id: nextId(), text, head };
+   611→        setFeed((f) => [item, ...f].slice(0, 5));
+   612→        window.setTimeout(() => {
+   613→          if (mountedRef.current) setFeed((f) => f.filter((x) => x.id !== item.id));
+   614→        }, 5200);
+   615→      },
+   616→      onDamageFrom: (angleDeg) => {
+   617→        if (!mountedRef.current) return;
+   618→        const m = { id: nextId(), angle: angleDeg };
+   619→        setDmgMarks((cur) => [...cur.slice(-5), m]);
+   620→        window.setTimeout(() => {
+   621→          if (mountedRef.current) setDmgMarks((cur) => cur.filter((x) => x.id !== m.id));
+   622→        }, 1100);
+   623→      },
+   624→      onFirePing: (angleDeg, big) => {
+   625→        if (!mountedRef.current) return;
+   626→        const p = { id: nextId(), angle: angleDeg, big };
+   627→        setPips((cur) => [...cur.slice(-10), p]);
+   628→        window.setTimeout(() => {
+   629→          if (mountedRef.current) setPips((cur) => cur.filter((x) => x.id !== p.id));
+   630→        }, 1600);
+   631→      },
+   632→      onCenterMsg: (text, sub) => {
+   633→        if (!mountedRef.current) return;
+   634→        const m = { id: nextId(), text, sub };
+   635→        setMsg(m);
+   636→        window.setTimeout(() => {
+   637→          if (mountedRef.current) setMsg((cur) => (cur && cur.id === m.id ? null : cur));
+   638→        }, 3000);
+   639→      },
+   640→      onDeathStats: (s) => {
+   641→        if (mountedRef.current) {
+   642→          setDeathStats(s);
+   643→          setBest(s.best);
+   644→        }
+   645→      },
+   646→    });
+   647→    gameRef.current = game;
+   648→    (window as unknown as { __sandstorm?: Game }).__sandstorm = game;
+   649→    const bestTimer = window.setTimeout(() => {
+   650→      if (!mountedRef.current) return;
+   651→      try {
+   652→        setBest(Number(localStorage.getItem('sandstorm_best') ?? '0') || 0);
+   653→      } catch {
+   654→        /* ignore */
+   655→      }
+   656→    }, 0);
+   657→
+   658→    return () => {
+   659→      mountedRef.current = false;
+   660→      window.clearTimeout(bestTimer);
+   661→      delete (window as unknown as { __sandstorm?: Game }).__sandstorm;
+   662→      netRef.current?.disconnect();
+   663→      netRef.current = null;
+   664→      game.dispose();
+   665→      gameRef.current = null;
+   666→    };
+   667→  }, []);
+   668→
+   669→  useEffect(() => {
+   670→    // load persisted settings + callsign + loadout once on mount
+   671→    try {
+   672→      const raw = localStorage.getItem('sandstorm_settings_v1');
+   673→      if (raw) setSettings({ ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<GameSettings>) });
+   674→      const cs = localStorage.getItem('sandstorm_callsign');
+   675→      if (cs && cs.trim()) setCallsign(cs);
+   676→      const lo = localStorage.getItem('sandstorm_loadout');
+   677→      if (lo && WEAPON_SPECS.some((w) => w.id === lo)) setLoadoutId(lo);
+   678→    } catch {
+   679→      /* ignore */
+   680→    }
+   681→  }, []);
+   682→
+   683→  useEffect(() => {
+   684→    try {
+   685→      localStorage.setItem('sandstorm_settings_v1', JSON.stringify(settings));
+   686→    } catch {
+   687→      /* ignore */
+   688→    }
+   689→    gameRef.current?.applySettings(settings);
+   690→  }, [settings]);
+   691→
+   692→  useEffect(() => {
+   693→    try {
+   694→      localStorage.setItem('sandstorm_callsign', callsign.trim());
+   695→    } catch {
+   696→      /* ignore */
+   697→    }
+   698→  }, [callsign]);
+   699→
+   700→  const updateSetting = useCallback(<K extends keyof GameSettings>(k: K, v: GameSettings[K]) => {
+   701→    setSettings((s) => ({ ...s, [k]: v }));
+   702→  }, []);
+   703→
+   704→  const applyBots = useCallback((b: boolean) => {
+   705→    botsRef.current = b;
+   706→    setBots(b);
+   707→  }, []);
+   708→
+   709→  const applyTeamSize = useCallback((n: TeamSize) => {
+   710→    teamSizeRef.current = n;
+   711→    setTeamSize(n);
+   712→  }, []);
+   713→
+   714→  const applyMatchLen = useCallback((s: number) => {
+   715→    matchLenRef.current = s;
+   716→    setMatchLen(s);
+   717→  }, []);
+   718→
+   719→  const pickLoadout = useCallback((id: string) => {
+   720→    setLoadoutId(id);
+   721→    try {
+   722→      localStorage.setItem('sandstorm_loadout', id);
+   723→    } catch {
+   724→      /* ignore */
+   725→    }
+   726→    gameRef.current?.setPrimary(id);
+   727→  }, []);
+   728→
+   729→  const handleDeploy = useCallback(() => {
+   730→    setDeathStats(null);
+   731→    setScreen('loadout'); // every deploy starts at the gun rack
+   732→  }, []);
+   733→
+   734→  const handleArmUp = useCallback(() => {
+   735→    setDeathStats(null);
+   736→    gameRef.current?.setPrimary(loadoutId);
+   737→    gameRef.current?.startGame();
+   738→  }, [loadoutId]);
+   739→
+   740→  const handleResume = useCallback(() => gameRef.current?.resume(), []);
+   741→  const handleRestart = useCallback(() => {
+   742→    setDeathStats(null);
+   743→    gameRef.current?.setPrimary(loadoutId);
+   744→    gameRef.current?.restart();
+   745→    if (isHostRef.current) netRef.current?.requestRestart();
+   746→  }, [loadoutId]);
+   747→
+   748→  const toggleMute = useCallback(() => {
+   749→    if (gameRef.current) setMuted(gameRef.current.toggleMute());
+   750→  }, []);
+   751→
+   752→  // ------------------------------------------------------- multiplayer UI
+   753→
+   754→  // live refs + derived lobby values (used by net callbacks and the lobby UI)
+   755→  const lobbyPlayersRef = useRef<LobbyPlayer[]>([]);
+   756→  useEffect(() => {
+   757→    lobbyPlayersRef.current = lobbyPlayers;
+   758→  }, [lobbyPlayers]);
+   759→  const me: LobbyPlayer | null =
+   760→    lobbyPlayers.find((p) => p.id === netRef.current?.id) ?? null;
+   761→  const meTeam: TeamSide = me?.team ?? 'red';
+   762→  const iAmReady = !!me?.ready;
+   763→  // the host may start only when EVERY operator in the room is ready
+   764→  const allReady = lobbyPlayers.length > 0 && lobbyPlayers.every((p) => p.ready);
+   765→  const notReadyCount = lobbyPlayers.filter((p) => !p.ready).length;
+   766→  const redPlayers = lobbyPlayers.filter((p) => p.team === 'red');
+   767→  const bluePlayers = lobbyPlayers.filter((p) => p.team === 'blue');
+   768→  const roomCapacity = teamSize * 2;
+   769→
+   770→  const attachNetHandlers = useCallback(
+   771→    (net: NetClient) => {
+   772→      net.onLobby = (players, botsFlag, ts, tl) => {
+   773→        if (mountedRef.current) {
+   774→          setLobbyPlayers(players);
+   775→          if (typeof ts === 'number') applyTeamSize(Math.min(10, Math.max(1, ts)) as TeamSize);
+   776→          if (typeof tl === 'number') applyMatchLen(tl);
+   777→        }
+   778→        if (typeof botsFlag === 'boolean') applyBots(botsFlag);
+   779→      };
+   780→      net.onBots = (b) => {
+   781→        if (mountedRef.current) applyBots(b);
+   782→      };
+   783→      net.onPromoted = (h) => {
+   784→        isHostRef.current = h;
+   785→        if (mountedRef.current) setIsHost(h);
+   786→      };
+   787→      net.onStart = () => {
+   788→        const g = gameRef.current;
+   789→        const n = netRef.current;
+   790→        if (g && n) {
+   791→          const roster = lobbyPlayersRef.current;
+   792→          g.startMultiplayer(n, isHostRef.current ? 'host' : 'client', {
+   793→            bots: botsRef.current,
+   794→            teamSize: teamSizeRef.current,
+   795→            team: roster.find((p) => p.id === n.id)?.team ?? 'red',
+   796→            timeLimit: matchLenRef.current,
+   797→            roster,
+   798→          });
+   799→        }
+   800→      };
+   801→      net.onStartError = (error) => {
+   802→        if (mountedRef.current) setMpError(error);
+   803→      };
+   804→      net.onDisbanded = () => {
+   805→        if (!mountedRef.current) return;
+   806→        setScreen('menu');
+   807→        setMpError('HOST DISCONNECTED — SQUAD DISBANDED');
+   808→        setLobbyPlayers([]);
+   809→        setRoomCode('');
+   810→      };
+   811→      net.onEnded = () => {
+   812→        // the host sent everyone back to the lobby after a match
+   813→        if (!mountedRef.current) return;
+   814→        gameRef.current?.returnToLobby();
+   815→        setMatchEnd(null);
+   816→        setScreen('lobby');
+   817→      };
+   818→    },
+   819→    [applyBots, applyTeamSize]
+   820→  );
+   821→
+   822→  const handleCreateSquad = useCallback(async () => {
+   823→    if (mpBusy) return;
+   824→    const name = callsign.trim();
+   825→    if (!name) {
+   826→      setMpError('ENTER A CALLSIGN BEFORE CREATING A SERVER');
+   827→      return;
+   828→    }
+   829→    setMpBusy(true);
+   830→    setMpError('');
+   831→    const net = new NetClient();
+   832→    netRef.current = net;
+   833→    attachNetHandlers(net);
+   834→    try {
+   835→      await net.waitReady();
+   836→      const ack = await net.create(name, botsRef.current, teamSizeRef.current, matchLenRef.current);
+   837→      if (!ack.ok) {
+   838→        setMpError(ack.error ?? 'FAILED TO CREATE SQUAD');
+   839→        net.disconnect();
+   840→        netRef.current = null;
+   841→        return;
+   842→      }
+   843→      isHostRef.current = true;
+   844→      setIsHost(true);
+   845→      setRoomCode(ack.code ?? '');
+   846→      setLobbyPlayers(ack.players ?? []);
+   847→      if (typeof ack.teamSize === 'number') {
+   848→        applyTeamSize(Math.min(10, Math.max(1, Math.round(ack.teamSize))) as TeamSize);
+   849→      }
+   850→      if (typeof ack.bots === 'boolean') applyBots(ack.bots);
+   851→      if (typeof ack.timeLimit === 'number') applyMatchLen(ack.timeLimit);
+   852→      (window as unknown as { __net?: NetClient }).__net = net;
+   853→      setScreen('lobby');
+   854→    } catch (e) {
+   855→      setMpError(e instanceof Error ? e.message : 'CONNECTION FAILED');
+   856→      net.disconnect();
+   857→      netRef.current = null;
+   858→    } finally {
+   859→      setMpBusy(false);
+   860→    }
+   861→  }, [callsign, attachNetHandlers, mpBusy, applyBots, applyTeamSize]);
+   862→
+   863→  const handleJoinSquad = useCallback(async () => {
+   864→    if (mpBusy) return;
+   865→    const name = callsign.trim();
+   866→    if (!name) {
+   867→      setMpError('ENTER A CALLSIGN BEFORE JOINING');
+   868→      return;
+   869→    }
+   870→    const code = joinCode.trim().toUpperCase();
+   871→    if (code.length < 4) {
+   872→      setMpError('ENTER A VALID SQUAD CODE');
+   873→      return;
+   874→    }
+   875→    setMpBusy(true);
+   876→    setMpError('');
+   877→    const net = new NetClient();
+   878→    netRef.current = net;
+   879→    attachNetHandlers(net);
+   880→    try {
+   881→      await net.waitReady();
+   882→      const ack = await net.join(code, name);
+   883→      if (!ack.ok) {
+   884→        setMpError(ack.error ?? 'SQUAD NOT FOUND');
+   885→        net.disconnect();
+   886→        netRef.current = null;
+   887→        return;
+   888→      }
+   889→      isHostRef.current = false;
+   890→      setIsHost(false);
+   891→      setRoomCode(ack.code ?? code);
+   892→      setLobbyPlayers(ack.players ?? []);
+   893→      if (typeof ack.teamSize === 'number') {
+   894→        applyTeamSize(Math.min(10, Math.max(1, Math.round(ack.teamSize))) as TeamSize);
+   895→      }
+   896→      if (typeof ack.bots === 'boolean') applyBots(ack.bots);
+   897→      if (typeof ack.timeLimit === 'number') applyMatchLen(ack.timeLimit);
+   898→      (window as unknown as { __net?: NetClient }).__net = net;
+   899→      setScreen('lobby');
+   900→    } catch (e) {
+   901→      setMpError(e instanceof Error ? e.message : 'CONNECTION FAILED');
+   902→      net.disconnect();
+   903→      netRef.current = null;
+   904→    } finally {
+   905→      setMpBusy(false);
+   906→    }
+   907→  }, [callsign, joinCode, attachNetHandlers, mpBusy, applyBots, applyTeamSize]);
+   908→
+   909→  const handleLobbyDeploy = useCallback(() => {
+   910→    // server double-checks: start only fires when every operator is ready
+   911→    netRef.current?.start();
+   912→  }, []);
+   913→
+   914→  const handleTeamSwitch = useCallback((team: TeamSide) => {
+   915→    if (me?.team === team) return;
+   916→    netRef.current?.setTeam(team);
+   917→  }, [me]);
+   918→
+   919→  const handleToggleReady = useCallback(() => {
+   920→    netRef.current?.setReady(!iAmReady);
+   921→  }, [iAmReady]);
+   922→
+   923→  const handleLeaveSquad = useCallback(() => {
+   924→    netRef.current?.disconnect();
+   925→    netRef.current = null;
+   926→    gameRef.current?.leaveToMenu();
+   927→    setScreen('menu');
+   928→    setLobbyPlayers([]);
+   929→    setRoomCode('');
+   930→    setMpError('');
+   931→  }, []);
+   932→
+   933→  const copyCode = useCallback(() => {
+   934→    try {
+   935→      void navigator.clipboard.writeText(roomCode);
+   936→      setCopied(true);
+   937→      window.setTimeout(() => setCopied(false), 1500);
+   938→    } catch {
+   939→      /* clipboard unavailable */
+   940→    }
+   941→  }, [roomCode]);
+   942→
+   943→  /** Host-only: flip the AI-bots room option (lobby, pre-start). */
+   944→  const toggleBots = useCallback(() => {
+   945→    if (!isHostRef.current) return;
+   946→    const next = !botsRef.current;
+   947→    applyBots(next);
+   948→    netRef.current?.setBots(next);
+   949→  }, [applyBots]);
+   950→
+   951→  /** Host-only: change the match time limit (lobby, pre-start). */
+   952→  const setMatchLength = useCallback(
+   953→    (seconds: number) => {
+   954→      if (!isHostRef.current) return;
+   955→      applyMatchLen(seconds);
+   956→      netRef.current?.setTimeLimit(seconds);
+   957→    },
+   958→    [applyMatchLen]
+   959→  );
+   960→
+   961→  /** Host: final whistle — reset scores/bots and redeploy everyone. */
+   962→  const handlePlayAgain = useCallback(() => {
+   963→    setDeathStats(null);
+   964→    gameRef.current?.setPrimary(loadoutId);
+   965→    gameRef.current?.restart();
+   966→    if (isHostRef.current) netRef.current?.requestRestart();
+   967→  }, [loadoutId]);
+   968→
+   969→  /** Host: take the squad back to the lobby (server resets the room). */
+   970→  const handleEndToLobby = useCallback(() => {
+   971→    netRef.current?.sendEnd(); // server answers with mp:ended → lobby for ALL
+   972→  }, []);
+   973→
+   974→  // prune stale pips periodically
+   975→  useEffect(() => {
+   976→    const iv = window.setInterval(() => setPips((cur) => cur.slice(-6)), 2000);
+   977→    return () => window.clearInterval(iv);
+   978→  }, []);
+   979→
+   980→  const playing = phase === 'playing';
+   981→  const hp = hud?.hp ?? 100;
+   982→
+   983→  return (
+   984→    <div className="fixed inset-0 select-none overflow-hidden bg-black font-mono">
+   985→      <div ref={containerRef} className="absolute inset-0" />
+   986→
+   987→      {/* ================================ HUD ================================ */}
+   988→      {playing && hud && (
+   989→        <div className="pointer-events-none absolute inset-0 text-white">
+   990→          {/* click-to-capture overlay (multiplayer deploy) */}
+   991→          {!hud.locked && (
+   992→            <div
+   993→              className="pointer-events-auto absolute inset-0 flex items-center justify-center bg-black/55"
+   994→              onClick={() => gameRef.current?.requestLock()}
+   995→            >
+   996→              <div className="rounded-md border border-amber-400/40 bg-black/70 px-8 py-6 text-center">
+   997→                <div className="text-lg font-bold tracking-[0.3em] text-amber-300">CLICK TO ENGAGE</div>
+   998→                <div className="mt-1 text-[11px] tracking-[0.2em] text-white/60">
+   999→                  CAPTURE MOUSE TO CONTROL YOUR OPERATOR
+  1000→                </div>
+  1001→              </div>
+  1002→            </div>
+  1003→          )}
+  1004→
+  1005→          {/* compass */}
+  1006→          <div className="absolute left-1/2 top-3 -translate-x-1/2">
+  1007→            <Compass hud={hud} pips={pips} />
+  1008→            {hud.teamMode && (
+  1009→              <div className="mx-auto mt-1.5">
+  1010→                {/* match header: RED kills vs BLUE kills around the match clock */}
+  1011→                <div className="flex w-[430px] max-w-[82vw] items-stretch justify-center overflow-hidden rounded-sm border border-white/15 bg-black/60 shadow-[0_2px_10px_rgba(0,0,0,0.5)] backdrop-blur-[2px]">
+  1012→                  <div className="flex flex-1 items-center justify-end gap-2.5 bg-red-950/50 px-3.5 py-1.5">
+  1013→                    <span className="text-[10px] font-bold tracking-[0.3em] text-red-300/80">RED</span>
+  1014→                    <span className="text-2xl font-black tabular-nums leading-none text-red-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
+  1015→                      {hud.teamRed}
+  1016→                    </span>
+  1017→                  </div>
+  1018→                  <div className="flex min-w-[92px] flex-col items-center justify-center border-x border-white/10 px-3 py-1">
+  1019→                    <span className="text-[8px] tracking-[0.3em] text-white/40">TIME LEFT</span>
+  1020→                    <span
+  1021→                      className={`text-lg font-black tabular-nums leading-none ${
+  1022→                        hud.matchTime >= 0 && hud.matchTime <= 30 ? 'animate-pulse text-red-400' : 'text-white'
+  1023→                      }`}
+  1024→                    >
+  1025→                      {hud.matchTime >= 0 ? fmtTime(hud.matchTime) : '∞'}
+  1026→                    </span>
+  1027→                  </div>
+  1028→                  <div className="flex flex-1 items-center justify-start gap-2.5 bg-sky-950/50 px-3.5 py-1.5">
+  1029→                    <span className="text-2xl font-black tabular-nums leading-none text-sky-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
+  1030→                      {hud.teamBlue}
+  1031→                    </span>
+  1032→                    <span className="text-[10px] font-bold tracking-[0.3em] text-sky-300/80">BLUE</span>
+  1033→                  </div>
+  1034→                </div>
+  1035→                <div className="mt-0.5 text-center text-[9px] tracking-[0.3em] text-white/40">
+  1036→                  YOU: {hud.myTeam.toUpperCase()} · KILLS SCORE · TAB = SCOREBOARD
+  1037→                </div>
+  1038→              </div>
+  1039→            )}
+  1040→            {hud.bossActive && (
+  1041→              <div className="mx-auto mt-1 w-[340px] max-w-[70vw]">
+  1042→                <div className="mb-0.5 flex items-center justify-between text-[10px] tracking-[0.25em] text-red-300">
+  1043→                  <span>{hud.bossName}</span>
+  1044→                  <span>{Math.ceil((hud.bossHp / hud.bossMaxHp) * 100)}%</span>
+  1045→                </div>
+  1046→                <div className="h-2 w-full overflow-hidden rounded-sm border border-red-500/50 bg-black/60">
+  1047→                  <div
+  1048→                    className="h-full bg-gradient-to-r from-red-700 to-red-400 transition-[width] duration-150"
+  1049→                    style={{ width: `${(hud.bossHp / hud.bossMaxHp) * 100}%` }}
+  1050→                  />
+  1051→                </div>
+  1052→              </div>
+  1053→            )}
+  1054→          </div>
+  1055→
+  1056→          {/* score panel + squad, top-left */}
+  1057→          <div className="absolute left-4 top-4 flex flex-col items-start gap-2">
+  1058→            <div className="rounded-sm border border-white/10 bg-black/40 px-3 py-2 backdrop-blur-[2px]">
+  1059→              <div className="text-[10px] tracking-[0.3em] text-white/60">SCORE</div>
+  1060→              <div className="text-2xl font-bold leading-none tracking-wider">{hud.score.toLocaleString()}</div>
+  1061→              <div className="mt-1 flex gap-3 text-[11px] text-white/75">
+  1062→                <span>KILLS {hud.kills}</span>
+  1063→                <span>TIME {fmtTime(hud.timeAlive)}</span>
+  1064→              </div>
+  1065→              <div className="mt-0.5 text-[10px] tracking-[0.2em] text-amber-300/90">
+  1066→                THREAT LV.{hud.threatLevel} · HOSTILES {hud.enemiesAlive}
+  1067→              </div>
+  1068→              {hud.mpMode && (
+  1069→                <div className="mt-1 text-[10px] tracking-[0.25em] text-emerald-300/90">
+  1070→                  SQUAD {hud.squadCode}
+  1071→                </div>
+  1072→              )}
+  1073→            </div>
+  1074→
+  1075→            {hud.mpMode && hud.squad.length > 1 && (
+  1076→              <div className="w-[190px] rounded-sm border border-white/10 bg-black/40 px-3 py-2 backdrop-blur-[2px]">
+  1077→                <div className="mb-1 text-[10px] tracking-[0.3em] text-emerald-300/80">OPERATORS</div>
+  1078→                {hud.squad.map((m, i) => (
+  1079→                  <div key={`${m.name}-${i}`} className="mb-1.5 last:mb-0">
+  1080→                    <div className="flex items-center justify-between text-[11px]">
+  1081→                      <span className="truncate text-white/85">
+  1082→                        {m.host ? <span className="mr-1 text-amber-300">★</span> : null}
+  1083→                        <span
+  1084→                          className={
+  1085→                            m.team === 'red' ? 'text-red-300' : m.team === 'blue' ? 'text-sky-300' : 'text-white/85'
+  1086→                          }
+  1087→                        >
+  1088→                          {m.name}
+  1089→                        </span>
+  1090→                      </span>
+  1091→                      <span className="text-white/50">{m.kills}K</span>
+  1092→                    </div>
+  1093→                    <div className="mt-0.5 h-[3px] w-full overflow-hidden rounded-sm bg-white/15">
+  1094→                      <div
+  1095→                        className={`h-full ${m.hp > 40 ? 'bg-emerald-400/80' : 'bg-red-500'}`}
+  1096→                        style={{ width: `${Math.max(0, Math.min(100, m.hp))}%` }}
+  1097→                      />
+  1098→                    </div>
+  1099→                  </div>
+  1100→                ))}
+  1101→              </div>
+  1102→            )}
+  1103→          </div>
+  1104→
+  1105→          {/* kill feed top-right */}
+  1106→          <div className="absolute right-4 top-4 flex w-[300px] flex-col items-end gap-1">
+  1107→            {settings.showFps && (
+  1108→              <div className="rounded-sm border border-white/10 bg-black/40 px-2 py-1 text-[11px] font-bold tracking-widest text-emerald-300 backdrop-blur-[2px]">
+  1109→                {hud.fps} FPS
+  1110→              </div>
+  1111→            )}
+  1112→            {feed.map((f) => (
+  1113→              <div
+  1114→                key={f.id}
+  1115→                className={`rounded-sm border px-2 py-1 text-[11px] tracking-wide backdrop-blur-[2px] ${
+  1116→                  f.head
+  1117→                    ? 'border-amber-400/40 bg-amber-950/50 text-amber-200'
+  1118→                    : 'border-white/10 bg-black/40 text-white/85'
+  1119→                }`}
+  1120→              >
+  1121→                {f.head ? <span className="mr-1 font-bold">[HS]</span> : null}
+  1122→                {f.text}
+  1123→              </div>
+  1124→            ))}
+  1125→          </div>
+  1126→
+  1127→          {/* minimap + health bottom-left */}
+  1128→          <div className="absolute bottom-4 left-4 flex flex-col gap-2">
+  1129→            <Minimap hud={hud} />
+  1130→            <div className="w-[150px]">
+  1131→              <div className="mb-1 flex justify-between text-[10px] tracking-[0.25em] text-white/70">
+  1132→                <span>HEALTH</span>
+  1133→                <span className={hp < 35 ? 'text-red-400' : ''}>{hp}</span>
+  1134→              </div>
+  1135→              <div className="h-1.5 w-full overflow-hidden rounded-sm border border-white/20 bg-black/50">
+  1136→                <div
+  1137→                  className={`h-full transition-[width] duration-200 ${
+  1138→                    hp < 35 ? 'bg-red-500' : 'bg-white/90'
+  1139→                  }`}
+  1140→                  style={{ width: `${hp}%` }}
+  1141→                />
+  1142→              </div>
+  1143→            </div>
+  1144→          </div>
+  1145→
+  1146→          {/* ammo bottom-right */}
+  1147→          <div className="absolute bottom-4 right-5 text-right">
+  1148→            <div className="text-[11px] tracking-[0.3em] text-white/60">
+  1149→              {hud.weaponName} · {hud.weaponMode} · {hud.weaponCaliber}
+  1150→            </div>
+  1151→            {hud.melee ? (
+  1152→              <div className="flex items-end justify-end gap-2 leading-none">
+  1153→                <span className="text-4xl font-black tracking-widest text-white">KNIFE</span>
+  1154→              </div>
+  1155→            ) : (
+  1156→              <div className="flex items-end justify-end gap-2 leading-none">
+  1157→                <span
+  1158→                  className={`text-5xl font-bold tabular-nums ${
+  1159→                    hud.ammo === 0 ? 'text-red-500' : hud.lowAmmo ? 'text-amber-300' : 'text-white'
+  1160→                  }`}
+  1161→                >
+  1162→                  {hud.ammo}
+  1163→                </span>
+  1164→                <span className="pb-1 text-2xl font-light text-white/50">|</span>
+  1165→                <span className={`pb-1 text-2xl tabular-nums ${hud.reserve === 0 ? 'text-red-400' : 'text-white/80'}`}>
+  1166→                  {hud.reserve}
+  1167→                </span>
+  1168→              </div>
+  1169→            )}
+  1170→            {/* weapon slot chips */}
+  1171→            <div className="mt-1.5 flex justify-end gap-1">
+  1172→              {hud.slots.map((s) => (
+  1173→                <span
+  1174→                  key={s.key}
+  1175→                  className={`rounded-sm border px-1.5 py-0.5 text-[9px] font-bold tracking-widest ${
+  1176→                    s.active
+  1177→                      ? 'border-amber-300/80 bg-amber-400/15 text-amber-200'
+  1178→                      : 'border-white/10 bg-black/30 text-white/35'
+  1179→                  }`}
+  1180→                >
+  1181→                  {s.key} {s.name}
+  1182→                </span>
+  1183→              ))}
+  1184→            </div>
+  1185→            {hud.reloading ? (
+  1186→              <div className="ml-auto mt-1 h-1 w-36 overflow-hidden rounded-sm bg-white/20">
+  1187→                <div className="h-full bg-amber-300" style={{ width: `${hud.reloadPct * 100}%` }} />
+  1188→              </div>
+  1189→            ) : (
+  1190→              <div className="mt-1 text-[10px] tracking-[0.2em] text-white/40">
+  1191→                {hud.melee
+  1192→                  ? 'LMB SLASH · 1 / 2 / 3 SWAP WEAPON'
+  1193→                  : hud.ammo === 0
+  1194→                    ? 'PRESS R TO RELOAD'
+  1195→                    : 'LMB FIRE · RMB AIM · 1/2/3 SWAP'}
+  1196→              </div>
+  1197→            )}
+  1198→          </div>
+  1199→
+  1200→          {/* crosshair + ADS reticle + hitmarker */}
+  1201→          <Crosshair hud={hud} />
+  1202→          <AdsReticle hud={hud} />
+  1203→          <ScopeOverlay hud={hud} />
+  1204→          <Hitmarker marker={marker} />
+  1205→
+  1206→          {/* damage vignette */}
+  1207→          <div
+  1208→            className="absolute inset-0 transition-opacity duration-150"
+  1209→            style={{
+  1210→              opacity: Math.max(hud.hurtFlash * 0.75, hud.lowHp ? 0.35 : 0),
+  1211→              background:
+  1212→                'radial-gradient(ellipse at center, rgba(255,0,0,0) 45%, rgba(180,0,0,0.55) 100%)',
+  1213→            }}
+  1214→          />
+  1215→
+  1216→          {/* directional damage indicators */}
+  1217→          {dmgMarks.map((d) => (
+  1218→            <div
+  1219→              key={d.id}
+  1220→              className="absolute left-1/2 top-1/2 h-[220px] w-[220px] -translate-x-1/2 -translate-y-1/2"
+  1221→              style={{ transform: `translate(-50%,-50%) rotate(${d.angle}deg)` }}
+  1222→            >
+  1223→              <div
+  1224→                className="absolute left-1/2 top-0 h-5 w-16 -translate-x-1/2 dmg-fade"
+  1225→                style={{
+  1226→                  background:
+  1227→                    'radial-gradient(ellipse at 50% 100%, rgba(255,60,40,0.95), rgba(255,60,40,0) 70%)',
+  1228→                  clipPath: 'polygon(15% 100%, 50% 0, 85% 100%)',
+  1229→                }}
+  1230→              />
+  1231→            </div>
+  1232→          ))}
+  1233→
+  1234→          {/* center messages */}
+  1235→          {msg && (msg.text || msg.sub) && (
+  1236→            <div key={msg.id} className="msg-anim absolute left-1/2 top-[24%] -translate-x-1/2 text-center">
+  1237→              <div className="text-xl font-bold tracking-[0.35em] text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)]">
+  1238→                {msg.text}
+  1239→              </div>
+  1240→              {msg.sub ? (
+  1241→                <div className="mt-1 text-xs tracking-[0.2em] text-amber-200/90">{msg.sub}</div>
+  1242→              ) : null}
+  1243→            </div>
+  1244→          )}
+  1245→
+  1246→          {/* hold-TAB team scoreboard */}
+  1247→          <TabScoreboard hud={hud} myId={netRef.current?.id} />
+  1248→
+  1249→          {muted && (
+  1250→            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 text-[10px] tracking-[0.3em] text-white/40">
+  1251→              AUDIO MUTED (M)
+  1252→            </div>
+  1253→          )}
+  1254→        </div>
+  1255→      )}
+  1256→
+  1257→      {/* ============================ START MENU ============================ */}
+  1258→      {phase === 'menu' && screen === 'menu' && (
+  1259→        <div className="absolute inset-0 flex items-center justify-center overflow-hidden bg-[radial-gradient(ellipse_at_center,rgba(60,50,30,0.88),rgba(8,8,6,0.97))] p-3">
+  1260→          {/* wide horizontal card — two columns so it never scrolls */}
+  1261→          <div className="grid max-h-[96vh] w-[980px] max-w-[97vw] grid-cols-1 overflow-y-auto rounded-lg border border-white/10 bg-black/55 text-white shadow-2xl backdrop-blur lg:grid-cols-[1.12fr_0.88fr] lg:overflow-hidden">
+  1262→            {/* left: branding + actions */}
+  1263→            <div className="flex flex-col justify-between p-7">
+  1264→              <div>
+  1265→                <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // TRAINING SERVER</div>
+  1266→                <h1 className="mt-2 text-4xl font-black tracking-[0.12em] drop-shadow-lg">
+  1267→                  OPERATION <span className="text-amber-300">SANDSTORM</span>
+  1268→                </h1>
+  1269→                <p className="mt-2 text-[13px] leading-relaxed text-white/70">
+  1270→                  Open-world desert combat, permanent daylight. Bots take cover and peek-fire,
+  1271→                  bullets fly with real travel time, health regens a slow 1 HP/s. Fly solo against
+  1272→                  AI waves — or squad up: RED vs BLUE team deathmatch, 1v1 to 10v10, joinable
+  1273→                  anytime (even mid-match) until the room is full. Most kills when the clock hits
+  1274→                  zero wins.
+  1275→                </p>
+  1276→              </div>
+  1277→
+  1278→              <div className="mt-5">
+  1279→                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/10 bg-white/[0.03] px-4 py-2.5">
+  1280→                  <div className="text-xs text-white/50">
+  1281→                    BEST SCORE <span className="ml-1 text-base font-bold text-white">{best.toLocaleString()}</span>
+  1282→                  </div>
+  1283→                  <div className="text-[10px] tracking-widest text-white/35">DESKTOP + MOUSE</div>
+  1284→                </div>
+  1285→                <div className="mt-3 grid grid-cols-2 gap-3">
+  1286→                  <Button
+  1287→                    onClick={() => setSettingsOpen(true)}
+  1288→                    variant="outline"
+  1289→                    className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent px-3 text-sm font-bold tracking-[0.2em] text-white hover:bg-white/10"
+  1290→                  >
+  1291→                    SETTINGS
+  1292→                  </Button>
+  1293→                  <Button
+  1294→                    onClick={() => setScreen('loadout')}
+  1295→                    variant="outline"
+  1296→                    className="h-12 min-h-[44px] cursor-pointer border-amber-400/40 bg-transparent px-3 text-sm font-bold tracking-[0.2em] text-amber-300 hover:bg-amber-400/10"
+  1297→                  >
+  1298→                    LOADOUT
+  1299→                  </Button>
+  1300→                  <Button
+  1301→                    onClick={() => setScreen('mp')}
+  1302→                    variant="outline"
+  1303→                    className="h-12 min-h-[44px] cursor-pointer border-emerald-400/40 bg-transparent px-3 text-sm font-bold tracking-[0.15em] text-emerald-300 hover:bg-emerald-400/10"
+  1304→                  >
+  1305→                    MULTIPLAYER
+  1306→                  </Button>
+  1307→                  <Button
+  1308→                    onClick={handleDeploy}
+  1309→                    className="h-12 min-h-[44px] cursor-pointer bg-amber-400 px-6 text-base font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+  1310→                  >
+  1311→                    DEPLOY SOLO
+  1312→                  </Button>
+  1313→                </div>
+  1314→                <div className="mt-2.5 text-center text-[10px] tracking-[0.25em] text-white/35">
+  1315→                  CLICK DEPLOY TO LOCK CURSOR · ESC PAUSES · M MUTES
+  1316→                </div>
+  1317→              </div>
+  1318→            </div>
+  1319→
+  1320→            {/* right: controls — compact single column */}
+  1321→            <div className="border-t border-white/10 bg-white/[0.03] p-6 lg:border-l lg:border-t-0">
+  1322→              <div className="text-[10px] font-bold tracking-[0.4em] text-white/45">FIELD MANUAL</div>
+  1323→              <div className="mt-3 space-y-[5px] text-[12px]">
+  1324→                <div className="flex justify-between gap-4"><span className="text-white/50">MOVE</span><span className="font-bold">W A S D</span></div>
+  1325→                <div className="flex justify-between gap-4"><span className="text-white/50">JUMP</span><span className="font-bold">SPACE</span></div>
+  1326→                <div className="flex justify-between gap-4"><span className="text-white/50">SPRINT / CROUCH</span><span className="font-bold">SHIFT / C</span></div>
+  1327→                <div className="flex justify-between gap-4"><span className="text-white/50">FIRE (FULL-AUTO)</span><span className="font-bold text-amber-300">LEFT MOUSE</span></div>
+  1328→                <div className="flex justify-between gap-4"><span className="text-white/50">AIM DOWN SIGHTS</span><span className="font-bold text-amber-300">RIGHT MOUSE</span></div>
+  1329→                <div className="flex justify-between gap-4"><span className="text-white/50">RELOAD</span><span className="font-bold">R</span></div>
+  1330→                <div className="flex justify-between gap-4"><span className="text-white/50">SWAP WEAPON</span><span className="font-bold">1 · 2 · 3 / WHEEL</span></div>
+  1331→                <div className="flex justify-between gap-4"><span className="text-white/50">KNIFE (SLOT 3)</span><span className="font-bold">ONE-HIT GRUNTS</span></div>
+  1332→                <div className="flex justify-between gap-4"><span className="text-white/50">TEAM SCOREBOARD</span><span className="font-bold text-amber-300">HOLD TAB</span></div>
+  1333→                <div className="flex justify-between gap-4"><span className="text-white/50">PAUSE / MUTE</span><span className="font-bold">ESC / M</span></div>
+  1334→              </div>
+  1335→              <div className="mt-4 rounded-md border border-white/10 bg-black/30 p-3 text-[11px] leading-relaxed text-white/55">
+  1336→                <div className="font-bold tracking-[0.25em] text-white/75">MATCH RULES</div>
+  1337→                <div className="mt-1">• Team score = total kills · highest wins at 0:00</div>
+  1338→                <div>• Match lengths 5 / 10 / 15 min — set by the host</div>
+  1339→                <div>• Ready up to start · uneven teams allowed</div>
+  1340→                <div>• Room codes stay joinable until the match is full</div>
+  1341→              </div>
+  1342→            </div>
+  1343→          </div>
+  1344→        </div>
+  1345→      )}
+  1346→
+  1347→      {/* ============================ LOADOUT ============================ */}
+  1348→      {phase === 'menu' && screen === 'loadout' && (
+  1349→        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(70,50,20,0.9),rgba(8,7,5,0.97))]">
+  1350→          <div className="max-h-[94vh] w-[880px] max-w-[95vw] overflow-y-auto rounded-lg border border-amber-400/20 bg-black/65 p-7 text-white shadow-2xl backdrop-blur">
+  1351→            <div className="flex flex-wrap items-end justify-between gap-3">
+  1352→              <div>
+  1353→                <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // GUN RACK</div>
+  1354→                <h1 className="mt-1 text-3xl font-black tracking-[0.12em] drop-shadow-lg">
+  1355→                  CHOOSE YOUR <span className="text-amber-300">LOADOUT</span>
+  1356→                </h1>
+  1357→                <p className="mt-1 text-[12px] text-white/60">
+  1358→                  Slot 1 = primary · Slot 2 = M1911 sidearm · Slot 3 = combat knife. Swap with 1 / 2 / 3.
+  1359→                </p>
+  1360→              </div>
+  1361→              <div className="rounded border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-right">
+  1362→                <div className="text-[9px] tracking-[0.3em] text-amber-300/70">SELECTED</div>
+  1363→                <div className="text-sm font-black tracking-wider text-amber-200">
+  1364→                  {WEAPON_SPECS.find((w) => w.id === loadoutId)?.name ?? 'M4A1 CARBINE'}
+  1365→                </div>
+  1366→              </div>
+  1367→            </div>
+  1368→
+  1369→            <div className="mt-5">
+  1370→              <LoadoutPicker selectedId={loadoutId} onPick={pickLoadout} />
+  1371→            </div>
+  1372→
+  1373→            <div className="mt-4 grid gap-2 rounded-md border border-white/10 bg-white/[0.03] p-3 text-[11px] sm:grid-cols-3">
+  1374→              <div>
+  1375→                <span className="font-bold text-amber-200">2 · M1911 SIDEARM</span>
+  1376→                <div className="text-white/50">Semi-auto .45 — 40 dmg, fast swap</div>
+  1377→              </div>
+  1378→              <div>
+  1379→                <span className="font-bold text-amber-200">3 · COMBAT KNIFE</span>
+  1380→                <div className="text-white/50">160 dmg slash — one-shots grunts</div>
+  1381→              </div>
+  1382→              <div>
+  1383→                <span className="font-bold text-white/80">EFFECTS</span>
+  1384→                <div className="text-white/50">INCENDIARY burns · GL-6 splashes · SCAR-H pierces</div>
+  1385→              </div>
+  1386→            </div>
+  1387→
+  1388→            <div className="mt-5 flex gap-3">
+  1389→              <Button
+  1390→                variant="outline"
+  1391→                onClick={() => setScreen('menu')}
+  1392→                className="h-12 min-h-[44px] cursor-pointer border-white/20 bg-transparent font-bold tracking-[0.25em] text-white hover:bg-white/10"
+  1393→              >
+  1394→                BACK
+  1395→              </Button>
+  1396→              <Button
+  1397→                onClick={handleArmUp}
+  1398→                className="h-12 min-h-[44px] flex-1 cursor-pointer bg-amber-400 text-base font-bold tracking-[0.3em] text-black hover:bg-amber-300"
+  1399→              >
+  1400→                ARM UP &amp; DEPLOY SOLO
+  1401→              </Button>
+  1402→            </div>
+  1403→          </div>
+  1404→        </div>
+  1405→      )}
+  1406→
+  1407→      {/* ====================== MULTIPLAYER PANEL ====================== */}
+  1408→      {phase === 'menu' && screen === 'mp' && (
+  1409→        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(20,50,35,0.9),rgba(5,8,6,0.97))] p-3">
+  1410→          <div className="max-h-[96vh] w-[620px] max-w-[94vw] overflow-y-auto rounded-lg border border-emerald-400/20 bg-black/60 p-6 text-white shadow-2xl backdrop-blur">
+  1411→            <div className="text-[11px] tracking-[0.5em] text-emerald-300/90">TASK FORCE 141 // SQUAD UPLINK</div>
+  1412→            <h1 className="mt-2 text-3xl font-black tracking-[0.12em] drop-shadow-lg">
+  1413→              MULTIPLAYER <span className="text-emerald-300">DEPLOY</span>
+  1414→            </h1>
+  1415→            <p className="mt-2 text-[13px] leading-relaxed text-white/70">
+  1416→              Squad up on the same network. Create a server and share the room code, or enter a
+  1417→              code to join. Rooms live in memory on the match host — no accounts, no database.
+  1418→              If you reload the page, just re-enter your callsign and join again.
+  1419→            </p>
+  1420→
+  1421→            <div className="mt-5">
+  1422→              <div className="mb-1 text-[10px] tracking-[0.3em] text-white/50">CALLSIGN</div>
+  1423→              <Input
+  1424→                value={callsign}
+  1425→                maxLength={16}
+  1426→                onChange={(e) => setCallsign(e.target.value)}
+  1427→                placeholder="Operator-001"
+  1428→                className="h-11 border-white/15 bg-white/[0.06] font-bold tracking-widest text-white"
+  1429→                aria-label="Callsign"
+  1430→              />
+  1431→            </div>
+  1432→
+  1433→            <div className="mt-5 grid gap-5 sm:grid-cols-2">
+  1434→              <div className="rounded-md border border-white/10 bg-white/[0.04] p-4">
+  1435→                <div className="text-[11px] font-bold tracking-[0.25em] text-emerald-300">CREATE SERVER</div>
+  1436→                <p className="mt-1 text-[11px] leading-relaxed text-white/55">
+  1437→                  Generate a room code and lead your team. RED vs BLUE team deathmatch.
+  1438→                </p>
+  1439→                <div className="mt-3 text-[10px] tracking-[0.25em] text-white/50">TEAM SIZE</div>
+  1440→                <div className="mt-1 grid grid-cols-5 gap-1.5">
+  1441→                  {([1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as TeamSize[]).map((n) => (
+  1442→                    <button
+  1443→                      key={n}
+  1444→                      type="button"
+  1445→                      onClick={() => applyTeamSize(n)}
+  1446→                      className={`h-9 min-h-[36px] cursor-pointer rounded border text-[11px] font-bold tracking-wider transition-colors ${
+  1447→                        teamSize === n
+  1448→                          ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+  1449→                          : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+  1450→                      }`}
+  1451→                    >
+  1452→                      {n}v{n}
+  1453→                    </button>
+  1454→                  ))}
+  1455→                </div>
+  1456→                <div className="mt-1 text-[10px] tracking-widest text-white/40">
+  1457→                  ROOM CAPACITY {teamSize * 2} OPERATORS
+  1458→                </div>
+  1459→                <div className="mt-3 text-[10px] tracking-[0.25em] text-white/50">BOTS</div>
+  1460→                <div className="mt-1 flex gap-2">
+  1461→                  <button
+  1462→                    type="button"
+  1463→                    onClick={() => applyBots(true)}
+  1464→                    className={`h-9 min-h-[36px] flex-1 cursor-pointer rounded border text-[11px] font-bold tracking-widest transition-colors ${
+  1465→                      bots
+  1466→                        ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+  1467→                        : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+  1468→                    }`}
+  1469→                  >
+  1470→                    WITH BOTS
+  1471→                  </button>
+  1472→                  <button
+  1473→                    type="button"
+  1474→                    onClick={() => applyBots(false)}
+  1475→                    className={`h-9 min-h-[36px] flex-1 cursor-pointer rounded border text-[11px] font-bold tracking-widest transition-colors ${
+  1476→                      !bots
+  1477→                        ? 'border-red-400 bg-red-500/20 text-red-200'
+  1478→                        : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+  1479→                    }`}
+  1480→                  >
+  1481→                    NO BOTS
+  1482→                  </button>
+  1483→                </div>
+  1484→                <div className={`mt-1 text-[10px] tracking-widest ${bots ? 'text-white/40' : 'text-red-300/90'}`}>
+  1485→                  {bots ? 'AI FILLS BOTH TEAMS' : 'HUMANS ONLY — UNEVEN TEAMS OK'}
+  1486→                </div>
+  1487→                <div className="mt-3 text-[10px] tracking-[0.25em] text-white/50">MATCH LENGTH</div>
+  1488→                <div className="mt-1 grid grid-cols-3 gap-1.5">
+  1489→                  {MATCH_LENGTHS.map((m) => (
+  1490→                    <button
+  1491→                      key={m.s}
+  1492→                      type="button"
+  1493→                      onClick={() => applyMatchLen(m.s)}
+  1494→                      className={`h-9 min-h-[36px] cursor-pointer rounded border text-[11px] font-bold tracking-wider transition-colors ${
+  1495→                        matchLen === m.s
+  1496→                          ? 'border-amber-400 bg-amber-400/20 text-amber-200'
+  1497→                          : 'border-white/15 bg-transparent text-white/60 hover:bg-white/10'
+  1498→                      }`}
+  1499→                    >
+  1500→                      {m.label}
+  1501→                    </button>
+  1502→                  ))}
+  1503→                </div>
+  1504→                <div className="mt-1 text-[10px] tracking-widest text-white/40">
+  1505→                  MOST KILLS AT 0:00 WINS · HOST CAN CHANGE IT IN THE LOBBY
+  1506→                </div>
+  1507→                <Button
+  1508→                  onClick={handleCreateSquad}
+  1509→                  disabled={mpBusy}
+  1510→                  className="mt-3 h-11 min-h-[44px] w-full cursor-pointer bg-emerald-500 font-bold tracking-[0.2em] text-black hover:bg-emerald-400 disabled:opacity-50"
+  1511→                >
+  1512→                  {mpBusy ? 'CONNECTING…' : 'CREATE'}
+  1513→                </Button>
+  1514→              </div>
+  1515→              <div className="rounded-md border border-white/10 bg-white/[0.04] p-4">
+  1516→                <div className="text-[11px] font-bold tracking-[0.25em] text-amber-300">JOIN SERVER</div>
+  1517→                <p className="mt-1 text-[11px] leading-relaxed text-white/55">
+  1518→                  Enter the 5-character room code. Codes stay joinable even after the match
+  1519→                  starts — you deploy straight into the fight (unless the room is full).
+  1520→                </p>
+  1521→                <Input
+  1522→                  value={joinCode}
+  1523→                  maxLength={5}
+  1524→                  onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+  1525→                  onKeyDown={(e) => {
+  1526→                    if (e.key === 'Enter') void handleJoinSquad();
+  1527→                  }}
+  1528→                  placeholder="ABC12"
+  1529→                  className="mt-3 h-11 border-white/15 bg-white/[0.06] text-center text-xl font-black tracking-[0.4em] text-amber-200"
+  1530→                  aria-label="Squad code"
+  1531→                />
+  1532→                <Button
+  1533→                  onClick={handleJoinSquad}
+  1534→                  disabled={mpBusy}
+  1535→                  className="mt-2 h-11 min-h-[44px] w-full cursor-pointer bg-amber-400 font-bold tracking-[0.2em] text-black hover:bg-amber-300 disabled:opacity-50"
+  1536→                >
+  1537→                  {mpBusy ? 'CONNECTING…' : 'JOIN'}
+  1538→                </Button>
+  1539→              </div>
+  1540→            </div>
+  1541→
+  1542→            {mpError && (
+  1543→              <div className="mt-4 rounded border border-red-500/40 bg-red-950/50 px-3 py-2 text-center text-[12px] font-bold tracking-widest text-red-300">
+  1544→                {mpError}
+  1545→              </div>
+  1546→            )}
+  1547→
+  1548→            <button
+  1549→              onClick={() => {
+  1550→                setScreen('menu');
+  1551→                setMpError('');
+  1552→              }}
+  1553→              className="mt-5 cursor-pointer text-[11px] tracking-[0.3em] text-white/45 hover:text-white/80"
+  1554→            >
+  1555→              ← BACK TO MENU
+  1556→            </button>
+  1557→          </div>
+  1558→        </div>
+  1559→      )}
+  1560→
+  1561→      {/* ============================ SQUAD LOBBY ============================ */}
+  1562→      {phase === 'menu' && screen === 'lobby' && (
+  1563→        <div className="absolute inset-0 flex items-center justify-center overflow-y-auto bg-[radial-gradient(ellipse_at_center,rgba(20,50,35,0.9),rgba(5,8,6,0.97))]">
+  1564→          <div className="my-auto w-[560px] max-w-[94vw] rounded-lg border border-emerald-400/20 bg-black/60 p-6 text-white shadow-2xl backdrop-blur">
+  1565→            <div className="text-center">
+  1566→              <div className="text-[11px] tracking-[0.5em] text-emerald-300/90">TEAM LOBBY</div>
+  1567→              <div className="mt-2 text-4xl font-black tracking-[0.35em] text-amber-300 drop-shadow-lg sm:text-5xl">
+  1568→                {roomCode}
+  1569→              </div>
+  1570→              <button
+  1571→                onClick={copyCode}
+  1572→                className="mt-1 cursor-pointer text-[10px] tracking-[0.3em] text-white/50 hover:text-white"
+  1573→              >
+  1574→                {copied ? '✓ COPIED' : 'CLICK TO COPY CODE'}
+  1575→              </button>
+  1576→              <div className="mt-2 text-[11px] tracking-[0.25em] text-white/60">
+  1577→                {teamSize}v{teamSize} TEAM DEATHMATCH ·{' '}
+  1578→                <span className="text-amber-200">{matchLen / 60} MIN MATCH</span> ·{' '}
+  1579→                <span className={bots ? 'text-emerald-300' : 'text-red-300'}>
+  1580→                  {bots ? 'AI BOTS FILL BOTH TEAMS' : 'HUMANS ONLY'}
+  1581→                </span>
+  1582→                {!isHost && ' · SET BY HOST'}
+  1583→              </div>
+  1584→              {isHost && (
+  1585→                <div className="mt-2 flex items-center justify-center gap-2">
+  1586→                  <span className="text-[10px] tracking-[0.3em] text-white/40">HOST:</span>
+  1587→                  {MATCH_LENGTHS.map((m) => (
+  1588→                    <button
+  1589→                      key={m.s}
+  1590→                      type="button"
+  1591→                      onClick={() => setMatchLength(m.s)}
+  1592→                      className={`h-7 min-h-[28px] cursor-pointer rounded border px-2.5 text-[10px] font-bold tracking-widest transition-colors ${
+  1593→                        matchLen === m.s
+  1594→                          ? 'border-amber-400 bg-amber-400/20 text-amber-200'
+  1595→                          : 'border-white/15 bg-transparent text-white/50 hover:bg-white/10'
+  1596→                      }`}
+  1597→                    >
+  1598→                      {m.label}
+  1599→                    </button>
+  1600→                  ))}
+  1601→                  <button
+  1602→                    type="button"
+  1603→                    onClick={toggleBots}
+  1604→                    className="ml-2 cursor-pointer text-[10px] tracking-[0.3em] text-white/40 hover:text-white/80"
+  1605→                  >
+  1606→                    TOGGLE BOTS
+  1607→                  </button>
+  1608→                </div>
+  1609→              )}
+  1610→            </div>
+  1611→
+  1612→            {/* team columns */}
+  1613→            <div className="mt-4 grid grid-cols-2 gap-3">
+  1614→              {([
+  1615→                { side: 'red' as TeamSide, list: redPlayers, border: 'border-red-500/40', head: 'text-red-300', bg: 'bg-red-950/30' },
+  1616→                { side: 'blue' as TeamSide, list: bluePlayers, border: 'border-sky-500/40', head: 'text-sky-300', bg: 'bg-sky-950/30' },
+  1617→              ]).map((col) => (
+  1618→                <div key={col.side} className={`rounded-md border ${col.border} ${col.bg} p-3`}>
+  1619→                  <div className={`mb-2 flex items-center justify-between text-[11px] font-bold tracking-[0.3em] ${col.head}`}>
+  1620→                    <span>{col.side.toUpperCase()} TEAM</span>
+  1621→                    <span className="text-white/40">{col.list.length}</span>
+  1622→                  </div>
+  1623→                  {col.list.length === 0 && (
+  1624→                    <div className="py-3 text-center text-[10px] tracking-widest text-white/30">
+  1625→                      NO OPERATORS
+  1626→                    </div>
+  1627→                  )}
+  1628→                  {col.list.map((p) => (
+  1629→                    <div key={p.id} className="border-b border-white/5 py-1.5 last:border-0">
+  1630→                      <div className="flex items-center justify-between text-[12px]">
+  1631→                        <span className="truncate font-bold tracking-wider text-white/90">
+  1632→                          {p.host ? <span className="mr-1 text-amber-300">★</span> : null}
+  1633→                          {p.name}
+  1634→                          {p.id === netRef.current?.id ? (
+  1635→                            <span className="ml-1.5 text-[9px] tracking-widest text-emerald-300">(YOU)</span>
+  1636→                          ) : null}
+  1637→                        </span>
+  1638→                        <span
+  1639→                          className={`ml-2 shrink-0 text-[9px] font-bold tracking-widest ${
+  1640→                            p.ready ? 'text-emerald-300' : 'text-white/30'
+  1641→                          }`}
+  1642→                        >
+  1643→                          {p.ready ? '✓ READY' : 'NOT READY'}
+  1644→                        </span>
+  1645→                      </div>
+  1646→                    </div>
+  1647→                  ))}
+  1648→                </div>
+  1649→              ))}
+  1650→            </div>
+  1651→
+  1652→            {/* my operator controls: pick a side + ready up */}
+  1653→            <div className="mt-4 rounded-md border border-white/10 bg-white/[0.04] p-3">
+  1654→              <div className="flex flex-wrap items-center justify-between gap-3">
+  1655→                <div>
+  1656→                  <div className="text-[10px] tracking-[0.25em] text-white/50">YOUR TEAM</div>
+  1657→                  <div className="mt-1 flex gap-2">
+  1658→                    <button
+  1659→                      type="button"
+  1660→                      onClick={() => handleTeamSwitch('red')}
+  1661→                      className={`h-9 min-h-[36px] cursor-pointer rounded border px-4 text-[11px] font-bold tracking-widest transition-colors ${
+  1662→                        meTeam === 'red'
+  1663→                          ? 'border-red-400 bg-red-500/25 text-red-200'
+  1664→                          : 'border-white/15 bg-transparent text-white/55 hover:bg-white/10'
+  1665→                      }`}
+  1666→                    >
+  1667→                      RED
+  1668→                    </button>
+  1669→                    <button
+  1670→                      type="button"
+  1671→                      onClick={() => handleTeamSwitch('blue')}
+  1672→                      className={`h-9 min-h-[36px] cursor-pointer rounded border px-4 text-[11px] font-bold tracking-widest transition-colors ${
+  1673→                        meTeam === 'blue'
+  1674→                          ? 'border-sky-400 bg-sky-500/25 text-sky-200'
+  1675→                          : 'border-white/15 bg-transparent text-white/55 hover:bg-white/10'
+  1676→                      }`}
+  1677→                    >
+  1678→                      BLUE
+  1679→                    </button>
+  1680→                  </div>
+  1681→                </div>
+  1682→                <button
+  1683→                  type="button"
+  1684→                  onClick={handleToggleReady}
+  1685→                  className={`h-11 min-h-[44px] flex-1 cursor-pointer rounded border px-6 text-[13px] font-black tracking-[0.25em] transition-colors sm:flex-none ${
+  1686→                    iAmReady
+  1687→                      ? 'border-emerald-300 bg-emerald-500/30 text-emerald-100'
+  1688→                      : 'border-white/25 bg-white/[0.06] text-white hover:bg-white/15'
+  1689→                  }`}
+  1690→                >
+  1691→                  {iAmReady ? '✓ READY' : 'READY UP'}
+  1692→                </button>
+  1693→              </div>
+  1694→              <div className="mt-2 text-[10px] tracking-widest text-white/40">
+  1695→                ROOM {lobbyPlayers.length}/{roomCapacity} · PICK ANY SIDE — UNEVEN TEAMS CAN START
+  1696→              </div>
+  1697→            </div>
+  1698→
+  1699→            {mpError && (
+  1700→              <div className="mt-3 rounded border border-red-500/40 bg-red-950/50 px-3 py-2 text-center text-[12px] font-bold tracking-widest text-red-300">
+  1701→                {mpError}
+  1702→              </div>
+  1703→            )}
+  1704→
+  1705→            {isHost ? (
+  1706→              <Button
+  1707→                onClick={handleLobbyDeploy}
+  1708→                disabled={!allReady}
+  1709→                className="mt-4 h-12 min-h-[44px] w-full cursor-pointer bg-emerald-500 text-base font-bold tracking-[0.3em] text-black hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+  1710→              >
+  1711→                {allReady ? 'START OPERATION' : `WAITING — ${notReadyCount} NOT READY`}
+  1712→              </Button>
+  1713→            ) : (
+  1714→              <div className="mt-4 flex flex-col items-center gap-1.5">
+  1715→                <div className="flex items-center justify-center gap-2 text-[12px] tracking-[0.25em] text-emerald-300/90">
+  1716→                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+  1717→                  {iAmReady ? 'READY — WAITING FOR HOST TO START…' : 'READY UP TO HELP START THE MATCH'}
+  1718→                </div>
+  1719→              </div>
+  1720→            )}
+  1721→            {!allReady && (
+  1722→              <div className="mt-2 text-center text-[10px] tracking-widest text-amber-300/70">
+  1723→                THE MATCH STARTS ONLY WHEN EVERY OPERATOR IS READY
+  1724→              </div>
+  1725→            )}
+  1726→
+  1727→            <button
+  1728→              onClick={handleLeaveSquad}
+  1729→              className="mt-4 block w-full cursor-pointer text-center text-[11px] tracking-[0.3em] text-white/45 hover:text-white/80"
+  1730→            >
+  1731→              ← LEAVE SQUAD
+  1732→            </button>
+  1733→          </div>
+  1734→        </div>
+  1735→      )}
+  1736→
+  1737→      {/* ============================= PAUSED ============================= */}
+  1738→      {phase === 'paused' && (
+  1739→        <div className="absolute inset-0 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+  1740→          <div className="w-[420px] max-w-[92vw] rounded-lg border border-white/10 bg-black/70 p-7 text-white shadow-2xl">
+  1741→            <h2 className="text-center text-2xl font-bold tracking-[0.4em]">PAUSED</h2>
+  1742→            {hud && (
+  1743→              <div className="mt-4 grid grid-cols-3 gap-2 text-center text-xs text-white/70">
+  1744→                <div><div className="text-lg font-bold text-white">{hud.score}</div>SCORE</div>
+  1745→                <div><div className="text-lg font-bold text-white">{hud.kills}</div>KILLS</div>
+  1746→                <div><div className="text-lg font-bold text-white">{fmtTime(hud.timeAlive)}</div>TIME</div>
+  1747→              </div>
+  1748→            )}
+  1749→            <div className="mt-5">
+  1750→              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+  1751→                <span>MOUSE SENSITIVITY</span>
+  1752→                <span>{settings.sensitivity.toFixed(2)}</span>
+  1753→              </div>
+  1754→              <input
+  1755→                type="range"
+  1756→                min={0.2}
+  1757→                max={3}
+  1758→                step={0.05}
+  1759→                value={settings.sensitivity}
+  1760→                onChange={(e) => updateSetting('sensitivity', Number(e.target.value))}
+  1761→                className="h-2 w-full cursor-pointer accent-amber-400"
+  1762→                aria-label="Mouse sensitivity"
+  1763→              />
+  1764→              <button
+  1765→                type="button"
+  1766→                onClick={() => setSettingsOpen(true)}
+  1767→                className="mt-3 w-full cursor-pointer rounded border border-white/20 bg-transparent py-2 text-[12px] font-bold tracking-[0.25em] text-white hover:bg-white/10"
+  1768→              >
+  1769→                SETTINGS — GRAPHICS · AUDIO · CONTROLS
+  1770→              </button>
+  1771→            </div>
+  1772→            <div className="mt-6 flex flex-col gap-3">
+  1773→              {hud?.mpMode && (
+  1774→                <div className="text-center text-[11px] tracking-[0.3em] text-emerald-300/80">
+  1775→                  SQUAD {hud.squadCode} · {hud.squad.length} OPERATOR{hud.squad.length === 1 ? '' : 'S'}
+  1776→                </div>
+  1777→              )}
+  1778→              <Button
+  1779→                onClick={handleResume}
+  1780→                className="h-11 min-h-[44px] cursor-pointer bg-amber-400 font-bold tracking-[0.25em] text-black hover:bg-amber-300"
+  1781→              >
+  1782→                RESUME
+  1783→              </Button>
+  1784→              <div className="flex gap-3">
+  1785→                {!hud?.mpMode || isHostRef.current ? (
+  1786→                  <Button
+  1787→                    variant="outline"
+  1788→                    onClick={handleRestart}
+  1789→                    className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
+  1790→                  >
+  1791→                    RESTART
+  1792→                  </Button>
+  1793→                ) : null}
+  1794→                {hud?.mpMode ? (
+  1795→                  <Button
+  1796→                    variant="outline"
+  1797→                    onClick={handleLeaveSquad}
+  1798→                    className="h-11 min-h-[44px] flex-1 cursor-pointer border-red-400/30 bg-transparent font-bold tracking-widest text-red-300 hover:bg-red-500/10"
+  1799→                  >
+  1800→                    LEAVE SQUAD
+  1801→                  </Button>
+  1802→                ) : null}
+  1803→                <Button
+  1804→                  variant="outline"
+  1805→                  onClick={toggleMute}
+  1806→                  className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
+  1807→                >
+  1808→                  {muted ? 'UNMUTE' : 'MUTE'}
+  1809→                </Button>
+  1810→              </div>
+  1811→            </div>
+  1812→          </div>
+  1813→        </div>
+  1814→      )}
+  1815→
+  1816→      {/* ============================== DEAD ============================== */}
+  1817→      {phase === 'dead' && hud?.mpMode && (
+  1818→        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(90,0,0,0.55),rgba(5,0,0,0.92))]">
+  1819→          <div className="w-[460px] max-w-[92vw] rounded-lg border border-red-500/20 bg-black/70 p-8 text-center text-white shadow-2xl">
+  1820→            <div className="text-[11px] tracking-[0.5em] text-red-400/90">K.I.A.</div>
+  1821→            <h2 className="mt-2 text-3xl font-black tracking-[0.15em] text-red-100 drop-shadow-lg">
+  1822→              YOU WERE KILLED
+  1823→            </h2>
+  1824→            <div className="mt-1 text-sm text-white/60">
+  1825→              Eliminated by <span className="font-bold text-red-300">{hud.killedBy || 'OpFor'}</span>
+  1826→            </div>
+  1827→            <div className="mt-5 flex items-center justify-center gap-3">
+  1828→              <span className="inline-block h-2.5 w-2.5 animate-pulse rounded-full bg-red-400" />
+  1829→              <span className="text-lg font-bold tracking-[0.3em] text-amber-300">
+  1830→                REDEPLOY IN {Math.max(1, Math.ceil(hud.respawnIn))}s
+  1831→              </span>
+  1832→            </div>
+  1833→            <div className="mt-4 rounded-md border border-white/10 bg-white/[0.04] p-3">
+  1834→              <div className="mb-1.5 text-[10px] tracking-[0.3em] text-white/50">SWAP LOADOUT — SLOT 1 PRIMARY</div>
+  1835→              <LoadoutPicker compact selectedId={loadoutId} onPick={pickLoadout} />
+  1836→              <div className="mt-1.5 text-[9px] tracking-widest text-white/40">
+  1837→                APPLIES ON YOUR NEXT REDEPLOY · SCORE {hud.score.toLocaleString()} · KILLS {hud.kills}
+  1838→              </div>
+  1839→            </div>
+  1840→          </div>
+  1841→        </div>
+  1842→      )}
+  1843→
+  1844→      {phase === 'dead' && !(hud?.mpMode ?? false) && (
+  1845→        <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(90,0,0,0.6),rgba(5,0,0,0.95))]">
+  1846→          <div className="w-[520px] max-w-[92vw] rounded-lg border border-red-500/20 bg-black/70 p-8 text-center text-white shadow-2xl">
+  1847→            <div className="text-[11px] tracking-[0.5em] text-red-400/90">K.I.A.</div>
+  1848→            <h2 className="mt-2 text-4xl font-black tracking-[0.15em] text-red-100 drop-shadow-lg">
+  1849→              YOU WERE KILLED
+  1850→            </h2>
+  1851→            <div className="mt-1 text-sm text-white/60">
+  1852→              Eliminated by <span className="font-bold text-red-300">{deathStats?.killedBy ?? hud?.killedBy ?? 'OpFor'}</span>
+  1853→            </div>
+  1854→
+  1855→            {deathStats && (
+  1856→              <div className="mt-6 grid grid-cols-2 gap-3 text-left sm:grid-cols-4">
+  1857→                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+  1858→                  <div className="text-xl font-bold">{deathStats.score.toLocaleString()}</div>
+  1859→                  <div className="text-[10px] tracking-[0.2em] text-white/50">SCORE</div>
+  1860→                </div>
+  1861→                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+  1862→                  <div className="text-xl font-bold">{deathStats.kills}</div>
+  1863→                  <div className="text-[10px] tracking-[0.2em] text-white/50">KILLS</div>
+  1864→                </div>
+  1865→                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+  1866→                  <div className="text-xl font-bold">{fmtTime(deathStats.timeAlive)}</div>
+  1867→                  <div className="text-[10px] tracking-[0.2em] text-white/50">SURVIVED</div>
+  1868→                </div>
+  1869→                <div className="rounded border border-white/10 bg-white/[0.04] p-3">
+  1870→                  <div className="text-xl font-bold">{deathStats.bossKills}</div>
+  1871→                  <div className="text-[10px] tracking-[0.2em] text-white/50">BOSSES</div>
+  1872→                </div>
+  1873→              </div>
+  1874→            )}
+  1875→
+  1876→            {/* 5-second loadout-change window */}
+  1877→            <div className="mt-5 flex items-center justify-center gap-3">
+  1878→              <span className="inline-block h-2.5 w-2.5 animate-pulse rounded-full bg-red-400" />
+  1879→              <span className="text-lg font-bold tracking-[0.3em] text-amber-300">
+  1880→                CHANGE LOADOUT — {Math.max(1, Math.ceil(hud?.respawnIn ?? 1))}s
+  1881→              </span>
+  1882→            </div>
+  1883→            <div className="mt-3 rounded-md border border-white/10 bg-white/[0.04] p-3">
+  1884→              <LoadoutPicker compact selectedId={loadoutId} onPick={pickLoadout} />
+  1885→              <div className="mt-1.5 text-[9px] tracking-widest text-white/40">
+  1886→                SLOT 1 PRIMARY · SIDEARM + KNIFE ALWAYS CARRIED
+  1887→              </div>
+  1888→            </div>
+  1889→
+  1890→            <div className="mt-3 text-xs text-amber-300/80">
+  1891→              NEW HOSTILE VARIANTS HAVE BREACHED THE ZONE. BEST: {best.toLocaleString()}
+  1892→            </div>
+  1893→
+  1894→            <Button
+  1895→              onClick={handleRestart}
+  1896→              className="mt-5 h-12 min-h-[44px] w-full cursor-pointer bg-red-600 px-10 text-base font-bold tracking-[0.3em] text-white hover:bg-red-500"
+  1897→            >
+  1898→              REDEPLOY NOW
+  1899→            </Button>
+  1900→          </div>
+  1901→        </div>
+  1902→      )}
+  1903→
+  1904→      {/* ========================== MATCH RESULT ========================== */}
+  1905→      {phase === 'ended' && matchEnd && (
+  1906→        <div className="absolute inset-0 z-30 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(16,34,24,0.82),rgba(3,5,4,0.96))]">
+  1907→          <div className="max-h-[94vh] w-[800px] max-w-[94vw] overflow-y-auto rounded-lg border border-white/15 bg-black/75 p-6 text-white shadow-2xl backdrop-blur">
+  1908→            <div className="text-center">
+  1909→              <div className="text-[11px] tracking-[0.5em] text-amber-300/90">
+  1910→                SQUAD {hud?.squadCode ?? ''} · TIME LIMIT REACHED
+  1911→              </div>
+  1912→              <h2
+  1913→                className={`mt-2 text-5xl font-black tracking-[0.18em] drop-shadow-lg ${
+  1914→                  matchEnd.winner === 'draw'
+  1915→                    ? 'text-white/85'
+  1916→                    : matchEnd.winner === (hud?.myTeam ?? 'red')
+  1917→                      ? 'text-emerald-300'
+  1918→                      : 'text-red-400'
+  1919→                }`}
+  1920→              >
+  1921→                {matchEnd.winner === 'draw'
+  1922→                  ? 'MATCH DRAW'
+  1923→                  : matchEnd.winner === (hud?.myTeam ?? 'red')
+  1924→                    ? 'VICTORY'
+  1925→                    : 'DEFEAT'}
+  1926→              </h2>
+  1927→              <div className="mt-1 text-sm tracking-[0.2em] text-white/60">
+  1928→                {matchEnd.winner === 'draw'
+  1929→                  ? 'Neither side broke the tie'
+  1930→                  : `${matchEnd.winner.toUpperCase()} TEAM TAKES THE SECTOR`}
+  1931→              </div>
+  1932→
+  1933→              {/* final team scores */}
+  1934→              <div className="mx-auto mt-4 flex w-[430px] max-w-[85vw] items-stretch overflow-hidden rounded-sm border border-white/15">
+  1935→                <div className={`flex flex-1 items-center justify-end gap-2.5 px-4 py-2 ${matchEnd.winner === 'red' ? 'bg-red-900/60' : 'bg-red-950/40'}`}>
+  1936→                  <span className="text-[10px] font-bold tracking-[0.3em] text-red-300/80">RED</span>
+  1937→                  <span className="text-3xl font-black tabular-nums leading-none text-red-200">{matchEnd.red}</span>
+  1938→                </div>
+  1939→                <div className="flex items-center px-3 text-[10px] tracking-[0.3em] text-white/40">FINAL</div>
+  1940→                <div className={`flex flex-1 items-center justify-start gap-2.5 px-4 py-2 ${matchEnd.winner === 'blue' ? 'bg-sky-900/60' : 'bg-sky-950/40'}`}>
+  1941→                  <span className="text-3xl font-black tabular-nums leading-none text-sky-200">{matchEnd.blue}</span>
+  1942→                  <span className="text-[10px] font-bold tracking-[0.3em] text-sky-300/80">BLUE</span>
+  1943→                </div>
+  1944→              </div>
+  1945→            </div>
+  1946→
+  1947→            {/* final scoreboard */}
+  1948→            <div className="mt-5 flex gap-3">
+  1949→              <ScoreTeamColumn side="red" rows={matchEnd.board} myId={netRef.current?.id} />
+  1950→              <ScoreTeamColumn side="blue" rows={matchEnd.board} myId={netRef.current?.id} />
+  1951→            </div>
+  1952→
+  1953→            <div className="mt-5 flex flex-col gap-3 sm:flex-row">
+  1954→              {isHost ? (
+  1955→                <>
+  1956→                  <Button
+  1957→                    onClick={handlePlayAgain}
+  1958→                    className="h-12 min-h-[44px] flex-1 cursor-pointer bg-emerald-500 text-base font-bold tracking-[0.3em] text-black hover:bg-emerald-400"
+  1959→                  >
+  1960→                    PLAY AGAIN
+  1961→                  </Button>
+  1962→                  <Button
+  1963→                    onClick={handleEndToLobby}
+  1964→                    variant="outline"
+  1965→                    className="h-12 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-[0.25em] text-white hover:bg-white/10"
+  1966→                  >
+  1967→                    BACK TO LOBBY
+  1968→                  </Button>
+  1969→                </>
+  1970→              ) : (
+  1971→                <>
+  1972→                  <div className="flex flex-1 items-center justify-center text-[11px] tracking-[0.25em] text-white/50">
+  1973→                    WAITING FOR THE HOST — PLAY AGAIN OR LOBBY
+  1974→                  </div>
+  1975→                  <Button
+  1976→                    onClick={handleLeaveSquad}
+  1977→                    variant="outline"
+  1978→                    className="h-12 min-h-[44px] cursor-pointer border-red-400/30 bg-transparent px-6 font-bold tracking-[0.25em] text-red-300 hover:bg-red-500/10"
+  1979→                  >
+  1980→                    LEAVE MATCH
+  1981→                  </Button>
+  1982→                </>
+  1983→              )}
+  1984→            </div>
+  1985→          </div>
+  1986→        </div>
+  1987→      )}
+  1988→
+  1989→      {/* ============================ SETTINGS ============================ */}
+  1990→      {settingsOpen && (
+  1991→        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 backdrop-blur-sm">
+  1992→          <div className="max-h-[92vh] w-[540px] max-w-[94vw] overflow-y-auto rounded-lg border border-white/10 bg-black/85 p-7 text-white shadow-2xl">
+  1993→            <div className="text-[11px] tracking-[0.5em] text-amber-300/90">TASK FORCE 141 // LOADOUT CONFIG</div>
+  1994→            <h2 className="mt-1 text-2xl font-black tracking-[0.25em]">SETTINGS</h2>
+  1995→
+  1996→            {/* CONTROLS */}
+  1997→            <div className="mt-5 text-[10px] tracking-[0.3em] text-white/40">CONTROLS</div>
+  1998→            <div className="mt-2">
+  1999→              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+  2000→                <span>MOUSE SENSITIVITY</span>
+
+[showing lines 1-2000 of 2161; use offset=2001 with limit to continue reading]
