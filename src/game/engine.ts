@@ -425,7 +425,7 @@ export class Game {
 
   /** Debug/verification probe. */
   debug() {
-    const out = {
+    const out: Record<string, unknown> = {
       pos: [Number(this.pos.x.toFixed(2)), Number(this.pos.y.toFixed(2)), Number(this.pos.z.toFixed(2))],
       yawDeg: Math.round((((-this.yaw * 180) / Math.PI) % 360 + 360) % 360),
       hp: Math.round(this.hp),

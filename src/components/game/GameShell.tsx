@@ -427,6 +427,7 @@ export default function GameShell() {
       setIsHost(true);
       setRoomCode(ack.code ?? '');
       setLobbyPlayers(ack.players ?? []);
+      (window as unknown as { __net?: NetClient }).__net = net;
       setScreen('lobby');
     } catch (e) {
       setMpError(e instanceof Error ? e.message : 'CONNECTION FAILED');
@@ -462,6 +463,7 @@ export default function GameShell() {
       setIsHost(false);
       setRoomCode(ack.code ?? code);
       setLobbyPlayers(ack.players ?? []);
+      (window as unknown as { __net?: NetClient }).__net = net;
       setScreen('lobby');
     } catch (e) {
       setMpError(e instanceof Error ? e.message : 'CONNECTION FAILED');
