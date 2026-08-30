@@ -2191,7 +2191,12 @@ export class Game {
     const stickX = Math.abs(this.touchMoveX) > 0.14 ? this.touchMoveX : 0;
     const moveZ = stickZ !== 0 ? stickZ : kz;
     const moveX = stickX !== 0 ? stickX : kx;
-    const stickMag = Math.min(1, Math.hypot(stickX, stickZ));
+    // analog magnitude: from the touch stick when it's in use, otherwise from
+    // the keyboard — never from the stick alone (that zeroed desktop walking!)
+    const stickMag =
+      stickX !== 0 || stickZ !== 0
+        ? Math.min(1, Math.hypot(stickX, stickZ))
+        : Math.min(1, Math.hypot(kx, kz));
     const moving = moveZ !== 0 || moveX !== 0;
 
     const wantCrouch = this.keys.has('KeyC') || this.keys.has('ControlLeft');

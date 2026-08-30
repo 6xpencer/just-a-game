@@ -205,3 +205,17 @@ Work Log:
 Stage Summary:
 - PAUSE menu now has a prominent full SETTINGS entry; settings work identically from menu and mid-match pause.
 - Players can resize the whole display (HUD scale 70-140%), resize/fade every touch button (70-160% / 30-100%), and drag ANY control anywhere on screen — exactly like COD Mobile's control customization — with per-device persistence, RESET, and safe CANCEL.
+
+---
+Task ID: 11
+Agent: main (Z.ai Code)
+Task: URGENT BUGFIX — player cannot walk on desktop ("DUDE, I CANT WALK WHEN IN DESKTOP")
+
+Work Log:
+- Root-caused: Task 10's analog-stick refactor in engine.ts updatePlayer() computed move magnitude as `stickMag = Math.min(1, Math.hypot(stickX, stickZ))` from the TOUCH STICK ONLY. On desktop the stick rests at (0,0) → stickMag = 0 → targetVx/targetVz = dir * speed * 0 = 0 → WASD produced zero velocity (mouse look still worked, so it felt like "controls dead").
+- Fix (engine.ts ~line 2194): magnitude now falls back to keyboard input — `stickMag = (stickX||stickZ) ? min(1,hypot(stickX,stickZ)) : min(1,hypot(kx,kz))`. Keyboard gets full digital magnitude (diagonals clamp to 1, direction already normalized); touch stick behavior byte-identical when in use. Sprint gate (stickMag > 0.55) restored for keyboard Shift+W as a side effect.
+- Verified E2E with agent-browser (desktop 1280x720): deploy solo → phase playing, pointer locked, fullscreen on. Synthetic hold KeyW 1.2s → pos.z 96 → 95.16 (moved); sustained 2s walk test displaced 1.09m; headless rAF throttled to 2.5fps + dt clamp 0.05 explains "slow" real-time distance (game-time ran ~12.5% of real time — math exact, not a speed bug). Clicked RESUME from pause → re-locked → strafe test: KeyD x 0→+0.35, KeyA x +0.35→-0.08, KeyS z 93.89→94.48. All four directions confirmed. Jump (Space) untouched. Touch stick path unchanged (magnitude still from hypot of stick axes).
+- Regression-checked prior features during the same session: ESC → pause screen still shows sensitivity slider + amber "⚙ SETTINGS" entry; settings panel opens from pause (DISPLAY 100% slider visible, touch-only sections correctly hidden on desktop); BACK → RESUME returns to playing with pointer lock re-engaged. Lint clean, zero dev.log errors.
+
+Stage Summary:
+- Desktop walking (and sprinting) fully restored; root cause was stick-magnitude zeroing target velocity when no touch stick present. One-line magnitude fallback fix in updatePlayer; no API or persistence changes.
