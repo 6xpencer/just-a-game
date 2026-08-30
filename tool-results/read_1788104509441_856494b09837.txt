@@ -1,0 +1,702 @@
+   701→    >
+   702→      <div className="flex items-start justify-between gap-2">
+   703→        <div>
+   704→          <div className={`text-[13px] font-black tracking-wider ${selected ? 'text-amber-200' : 'text-white'}`}>
+   705→            {spec.name}
+   706→          </div>
+   707→          <div className="text-[9px] tracking-[0.25em] text-white/40">{spec.cls}</div>
+   708→        </div>
+   709→        <span className={`rounded border px-1.5 py-0.5 text-[9px] font-bold tracking-widest ${effectColor}`}>
+   710→          {spec.mode.toUpperCase()}
+   711→        </span>
+   712→      </div>
+   713→      <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1">
+   714→        <StatBar label="DAMAGE" value={spec.damage} max={130} />
+   715→        <StatBar label="RPM" value={spec.rpm} max={950} />
+   716→        <StatBar label="MAG" value={spec.magSize} max={100} />
+   717→        <StatBar label="RANGE" value={Math.round(spec.zoom * 3)} max={180} />
+   718→      </div>
+   719→      <div className="mt-2 text-[10px] leading-snug text-white/55">{spec.effectDesc}</div>
+   720→    </button>
+   721→  );
+   722→}
+   723→
+   724→function LoadoutPicker({
+   725→  selectedId,
+   726→  onPick,
+   727→  compact,
+   728→}: {
+   729→  selectedId: string;
+   730→  onPick: (id: string) => void;
+   731→  compact?: boolean;
+   732→}) {
+   733→  if (compact) {
+   734→    return (
+   735→      <div className="grid grid-cols-4 gap-1.5">
+   736→        {WEAPON_SPECS.map((w) => (
+   737→          <button
+   738→            key={w.id}
+   739→            type="button"
+   740→            onClick={() => onPick(w.id)}
+   741→            className={`cursor-pointer rounded border px-1 py-1.5 text-[9px] font-bold tracking-wider transition-colors ${
+   742→              selectedId === w.id
+   743→                ? 'border-amber-400 bg-amber-400/15 text-amber-200'
+   744→                : 'border-white/10 bg-black/40 text-white/55 hover:border-white/30 hover:text-white'
+   745→            }`}
+   746→            title={`${w.cls} — ${w.effectDesc}`}
+   747→          >
+   748→            {w.name.split(' ')[0]}
+   749→          </button>
+   750→        ))}
+   751→      </div>
+   752→    );
+   753→  }
+   754→  return (
+   755→    <div className="grid gap-2.5 sm:grid-cols-2">
+   756→      {WEAPON_SPECS.map((w) => (
+   757→        <WeaponCard key={w.id} spec={w} selected={selectedId === w.id} onPick={() => onPick(w.id)} />
+   758→      ))}
+   759→    </div>
+   760→  );
+   761→}
+   762→
+   763→// --------------------------------------------------------------- scoreboard
+   764→
+   765→/** One team column of the kill scoreboard (TAB overlay + match results). */
+   766→function ScoreTeamColumn({
+   767→  side,
+   768→  rows,
+   769→  myId,
+   770→}: {
+   771→  side: TeamSide;
+   772→  rows: ScoreRow[];
+   773→  myId?: string;
+   774→}) {
+   775→  const sorted = rows
+   776→    .filter((r) => r.team === side)
+   777→    .sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || a.name.localeCompare(b.name));
+   778→  const accent = side === 'red' ? 'text-red-300' : 'text-sky-300';
+   779→  const bar = side === 'red' ? 'border-red-500/40' : 'border-sky-500/40';
+   780→  return (
+   781→    <div className={`flex-1 rounded-md border ${bar} bg-black/45 p-3`}>
+   782→      <div className={`mb-2 flex items-center justify-between text-[11px] font-black tracking-[0.3em] ${accent}`}>
+   783→        <span>{side.toUpperCase()} TEAM</span>
+   784→        <span className="tabular-nums text-white/60">{rows.filter((r) => r.team === side).reduce((s, r) => s + r.kills, 0)} KILLS</span>
+   785→      </div>
+   786→      <div className="mb-1 flex justify-between text-[9px] tracking-[0.25em] text-white/35">
+   787→        <span>OPERATOR</span>
+   788→        <span>
+   789→          <span className="mr-2 inline-block w-5 text-center">K</span>
+   790→          <span className="inline-block w-5 text-center">D</span>
+   791→        </span>
+   792→      </div>
+   793→      {sorted.length === 0 && (
+   794→        <div className="py-2 text-center text-[10px] tracking-widest text-white/30">NO OPERATORS</div>
+   795→      )}
+   796→      {sorted.map((r) => (
+   797→        <div
+   798→          key={r.id}
+   799→          className={`flex items-center justify-between border-b border-white/5 py-1 text-[12px] last:border-0 ${
+   800→            r.alive ? '' : 'opacity-40'
+   801→          }`}
+   802→        >
+   803→          <span className="truncate pr-2 font-bold tracking-wider text-white/90">
+   804→            {r.host ? <span className="mr-1 text-amber-300">★</span> : null}
+   805→            {r.name}
+   806→            {!r.alive ? <span className="ml-1.5 text-[8px] tracking-widest text-red-400/80">K.I.A.</span> : null}
+   807→            {r.bot ? <span className="ml-1.5 text-[8px] tracking-widest text-white/40">[BOT]</span> : null}
+   808→            {r.id === myId ? <span className="ml-1.5 text-[9px] tracking-widest text-emerald-300">(YOU)</span> : null}
+   809→          </span>
+   810→          <span className="tabular-nums text-white/80">
+   811→            <span className="mr-2 inline-block w-5 text-center font-bold">{r.kills}</span>
+   812→            <span className="inline-block w-5 text-center text-white/50">{r.deaths}</span>
+   813→          </span>
+   814→        </div>
+   815→      ))}
+   816→    </div>
+   817→  );
+   818→}
+   819→
+   820→/** Hold-TAB team scoreboard (like every arena shooter). */
+   821→function TabScoreboard({ hud, myId }: { hud: HudSnapshot; myId?: string }) {
+   822→  if (!hud.teamMode || !hud.scoreboardOpen) return null;
+   823→  return (
+   824→    <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/60 backdrop-blur-[2px]">
+   825→      <div className="w-[780px] max-w-[94vw] rounded-lg border border-white/15 bg-black/70 p-5 text-white shadow-2xl">
+   826→        <div className="flex items-center justify-between">
+   827→          <div>
+   828→            <div className="text-[10px] tracking-[0.4em] text-amber-300/90">TEAM DEATHMATCH</div>
+   829→            <div className="text-lg font-black tracking-[0.25em]">SQUAD {hud.squadCode}</div>
+   830→          </div>
+   831→          <div className="flex items-center gap-4">
+   832→            <div className="text-right">
+   833→              <div className="text-[9px] tracking-[0.3em] text-white/40">TIME LEFT</div>
+   834→              <div
+   835→                className={`text-xl font-black tabular-nums leading-none ${
+   836→                  hud.matchTime >= 0 && hud.matchTime <= 30 ? 'text-red-400' : 'text-white'
+   837→                }`}
+   838→              >
+   839→                {hud.matchTime >= 0 ? fmtTime(hud.matchTime) : '—'}
+   840→              </div>
+   841→            </div>
+   842→            <div className="text-center">
+   843→              <div className="text-[9px] tracking-[0.3em] text-white/40">SCORE</div>
+   844→              <div className="text-xl font-black tabular-nums leading-none">
+   845→                <span className="text-red-300">{hud.teamRed}</span>
+   846→                <span className="mx-1.5 text-white/40">:</span>
+   847→                <span className="text-sky-300">{hud.teamBlue}</span>
+   848→              </div>
+   849→            </div>
+   850→          </div>
+   851→        </div>
+   852→        <div className="mt-4 flex gap-3">
+   853→          <ScoreTeamColumn side="red" rows={hud.board} myId={myId} />
+   854→          <ScoreTeamColumn side="blue" rows={hud.board} myId={myId} />
+   855→        </div>
+   856→        <div className="mt-3 text-center text-[9px] tracking-[0.3em] text-white/35">
+   857→          RELEASE TAB TO RETURN TO THE FIGHT
+   858→        </div>
+   859→      </div>
+   860→    </div>
+   861→  );
+   862→}
+   863→
+   864→// ------------------------------------------------------------------- shell
+   865→
+   866→export default function GameShell() {
+   867→  const containerRef = useRef<HTMLDivElement | null>(null);
+   868→  const gameRef = useRef<Game | null>(null);
+   869→  const mountedRef = useRef(true);
+   870→
+   871→  const [phase, setPhase] = useState<GamePhase>('menu');
+   872→  const [hud, setHud] = useState<HudSnapshot | null>(null);
+   873→  const [feed, setFeed] = useState<FeedItem[]>([]);
+   874→  const [marker, setMarker] = useState<{ id: number; head: boolean; kill: boolean } | null>(null);
+   875→  const [killConf, setKillConf] = useState<{
+   876→    id: number;
+   877→    name: string;
+   878→    points: number;
+   879→    head: boolean;
+   880→    boss: boolean;
+   881→  } | null>(null);
+   882→  const [dmgMarks, setDmgMarks] = useState<DmgMark[]>([]);
+   883→  const [pips, setPips] = useState<Pip[]>([]);
+   884→  const [msg, setMsg] = useState<Msg | null>(null);
+   885→  const [deathStats, setDeathStats] = useState<DeathStats | null>(null);
+   886→  const [best, setBest] = useState(0);
+   887→  const [muted, setMuted] = useState(false);
+   888→  const [isTouchDevice, setIsTouchDevice] = useState(false);
+   889→  const [portrait, setPortrait] = useState(false);
+   890→  const [matchEnd, setMatchEnd] = useState<MatchResult | null>(null);
+   891→
+   892→  // settings (persisted + live-applied to the engine)
+   893→  const [settings, setSettings] = useState<GameSettings>(DEFAULT_SETTINGS);
+   894→  const [settingsOpen, setSettingsOpen] = useState(false);
+   895→
+   896→  // loadout selection (persisted)
+   897→  const [loadoutId, setLoadoutId] = useState('m4a1');
+   898→
+   899→  // multiplayer lobby state
+   900→  const netRef = useRef<NetClient | null>(null);
+   901→  const isHostRef = useRef(false);
+   902→  const [screen, setScreen] = useState<'menu' | 'mp' | 'lobby' | 'loadout'>('menu');
+   903→  const [callsign, setCallsign] = useState(() => {
+   904→    try {
+   905→      const saved = localStorage.getItem('sandstorm_callsign');
+   906→      if (saved && saved.trim()) return saved;
+   907→    } catch {
+   908→      /* ssr / storage unavailable */
+   909→    }
+   910→    return `Operator-${Math.floor(100 + Math.random() * 900)}`;
+   911→  });
+   912→  const [joinCode, setJoinCode] = useState('');
+   913→  const [roomCode, setRoomCode] = useState('');
+   914→  const [lobbyPlayers, setLobbyPlayers] = useState<LobbyPlayer[]>([]);
+   915→  const [isHost, setIsHost] = useState(false);
+   916→  const [mpError, setMpError] = useState('');
+   917→  const [mpBusy, setMpBusy] = useState(false);
+   918→  const [copied, setCopied] = useState(false);
+   919→  const [bots, setBots] = useState(true);
+   920→  const botsRef = useRef(true);
+   921→  const [teamSize, setTeamSize] = useState<TeamSize>(2);
+   922→  const teamSizeRef = useRef<TeamSize>(2);
+   923→  const [matchLen, setMatchLen] = useState(600); // match time limit (seconds)
+   924→  const matchLenRef = useRef(600);
+   925→
+   926→  useEffect(() => {
+   927→    mountedRef.current = true;
+   928→    const el = containerRef.current;
+   929→    if (!el) return;
+   930→
+   931→    const game = new Game(el, {
+   932→      onHud: (h) => {
+   933→        if (mountedRef.current) setHud(h);
+   934→      },
+   935→      onPhase: (p) => {
+   936→        if (!mountedRef.current) return;
+   937→        setPhase(p);
+   938→        if (p === 'playing') setMatchEnd(null);
+   939→      },
+   940→      onMatchEnd: (r) => {
+   941→        if (mountedRef.current) setMatchEnd(r);
+   942→      },
+   943→      onHitmarker: (head, kill) => {
+   944→        if (!mountedRef.current) return;
+   945→        const m = { id: nextId(), head, kill };
+   946→        setMarker(m);
+   947→        window.setTimeout(() => {
+   948→          if (mountedRef.current) setMarker((cur) => (cur && cur.id === m.id ? null : cur));
+   949→        }, 430);
+   950→      },
+   951→      onKillConfirm: (info) => {
+   952→        if (!mountedRef.current) return;
+   953→        const k = { id: nextId(), ...info };
+   954→        setKillConf(k);
+   955→        window.setTimeout(() => {
+   956→          if (mountedRef.current) setKillConf((cur) => (cur && cur.id === k.id ? null : cur));
+   957→        }, 1800);
+   958→      },
+   959→      onKillFeed: (text, head) => {
+   960→        if (!mountedRef.current) return;
+   961→        const item = { id: nextId(), text, head };
+   962→        setFeed((f) => [item, ...f].slice(0, 5));
+   963→        window.setTimeout(() => {
+   964→          if (mountedRef.current) setFeed((f) => f.filter((x) => x.id !== item.id));
+   965→        }, 5200);
+   966→      },
+   967→      onDamageFrom: (angleDeg) => {
+   968→        if (!mountedRef.current) return;
+   969→        const m = { id: nextId(), angle: angleDeg };
+   970→        setDmgMarks((cur) => [...cur.slice(-5), m]);
+   971→        window.setTimeout(() => {
+   972→          if (mountedRef.current) setDmgMarks((cur) => cur.filter((x) => x.id !== m.id));
+   973→        }, 1100);
+   974→      },
+   975→      onFirePing: (angleDeg, big) => {
+   976→        if (!mountedRef.current) return;
+   977→        const p = { id: nextId(), angle: angleDeg, big };
+   978→        setPips((cur) => [...cur.slice(-10), p]);
+   979→        window.setTimeout(() => {
+   980→          if (mountedRef.current) setPips((cur) => cur.filter((x) => x.id !== p.id));
+   981→        }, 1600);
+   982→      },
+   983→      onCenterMsg: (text, sub) => {
+   984→        if (!mountedRef.current) return;
+   985→        const m = { id: nextId(), text, sub };
+   986→        setMsg(m);
+   987→        window.setTimeout(() => {
+   988→          if (mountedRef.current) setMsg((cur) => (cur && cur.id === m.id ? null : cur));
+   989→        }, 3000);
+   990→      },
+   991→      onDeathStats: (s) => {
+   992→        if (mountedRef.current) {
+   993→          setDeathStats(s);
+   994→          setBest(s.best);
+   995→        }
+   996→      },
+   997→    });
+   998→    gameRef.current = game;
+   999→    (window as unknown as { __sandstorm?: Game }).__sandstorm = game;
+  1000→    const bestTimer = window.setTimeout(() => {
+  1001→      if (!mountedRef.current) return;
+  1002→      try {
+  1003→        setBest(Number(localStorage.getItem('sandstorm_best') ?? '0') || 0);
+  1004→      } catch {
+  1005→        /* ignore */
+  1006→      }
+  1007→    }, 0);
+  1008→
+  1009→    return () => {
+  1010→      mountedRef.current = false;
+  1011→      window.clearTimeout(bestTimer);
+  1012→      delete (window as unknown as { __sandstorm?: Game }).__sandstorm;
+  1013→      netRef.current?.disconnect();
+  1014→      netRef.current = null;
+  1015→      game.dispose();
+  1016→      gameRef.current = null;
+  1017→    };
+  1018→  }, []);
+  1019→
+  1020→  useEffect(() => {
+  1021→    // load persisted settings + callsign + loadout once on mount
+  1022→    try {
+  1023→      const raw = localStorage.getItem('sandstorm_settings_v1');
+  1024→      if (raw) setSettings({ ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<GameSettings>) });
+  1025→      const cs = localStorage.getItem('sandstorm_callsign');
+  1026→      if (cs && cs.trim()) setCallsign(cs);
+  1027→      const lo = localStorage.getItem('sandstorm_loadout');
+  1028→      if (lo && WEAPON_SPECS.some((w) => w.id === lo)) setLoadoutId(lo);
+  1029→    } catch {
+  1030→      /* ignore */
+  1031→    }
+  1032→  }, []);
+  1033→
+  1034→  useEffect(() => {
+  1035→    // touch / mobile detection → enable the on-screen control pad + lighter graphics
+  1036→    const coarse =
+  1037→      typeof window !== 'undefined' &&
+  1038→      (window.matchMedia('(pointer: coarse)').matches ||
+  1039→        /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent));
+  1040→    setIsTouchDevice(coarse);
+  1041→    if (coarse) {
+  1042→      gameRef.current?.enableTouchMode();
+  1043→      try {
+  1044→        if (!localStorage.getItem('sandstorm_settings_v1')) {
+  1045→          // first run on a phone/tablet: lighter default graphics for smooth FPS
+  1046→          setSettings((s) => ({ ...s, quality: 'low', renderDistance: Math.min(s.renderDistance, 150) }));
+  1047→        }
+  1048→      } catch {
+  1049→        /* ignore */
+  1050→      }
+  1051→    }
+  1052→    const pq = window.matchMedia('(orientation: portrait)');
+  1053→    const upd = () => setPortrait(pq.matches);
+  1054→    upd();
+  1055→    pq.addEventListener('change', upd);
+  1056→    return () => pq.removeEventListener('change', upd);
+  1057→  }, []);
+  1058→
+  1059→  useEffect(() => {
+  1060→    try {
+  1061→      localStorage.setItem('sandstorm_settings_v1', JSON.stringify(settings));
+  1062→    } catch {
+  1063→      /* ignore */
+  1064→    }
+  1065→    gameRef.current?.applySettings(settings);
+  1066→  }, [settings]);
+  1067→
+  1068→  useEffect(() => {
+  1069→    try {
+  1070→      localStorage.setItem('sandstorm_callsign', callsign.trim());
+  1071→    } catch {
+  1072→      /* ignore */
+  1073→    }
+  1074→  }, [callsign]);
+  1075→
+  1076→  const updateSetting = useCallback(<K extends keyof GameSettings>(k: K, v: GameSettings[K]) => {
+  1077→    setSettings((s) => ({ ...s, [k]: v }));
+  1078→  }, []);
+  1079→
+  1080→  const applyBots = useCallback((b: boolean) => {
+  1081→    botsRef.current = b;
+  1082→    setBots(b);
+  1083→  }, []);
+  1084→
+  1085→  const applyTeamSize = useCallback((n: TeamSize) => {
+  1086→    teamSizeRef.current = n;
+  1087→    setTeamSize(n);
+  1088→  }, []);
+  1089→
+  1090→  const applyMatchLen = useCallback((s: number) => {
+  1091→    matchLenRef.current = s;
+  1092→    setMatchLen(s);
+  1093→  }, []);
+  1094→
+  1095→  const pickLoadout = useCallback((id: string) => {
+  1096→    setLoadoutId(id);
+  1097→    try {
+  1098→      localStorage.setItem('sandstorm_loadout', id);
+  1099→    } catch {
+  1100→      /* ignore */
+  1101→    }
+  1102→    gameRef.current?.setPrimary(id);
+  1103→  }, []);
+  1104→
+  1105→  const handleDeploy = useCallback(() => {
+  1106→    setDeathStats(null);
+  1107→    setScreen('loadout'); // every deploy starts at the gun rack
+  1108→  }, []);
+  1109→
+  1110→  const handleArmUp = useCallback(() => {
+  1111→    setDeathStats(null);
+  1112→    gameRef.current?.setPrimary(loadoutId);
+  1113→    gameRef.current?.startGame();
+  1114→  }, [loadoutId]);
+  1115→
+  1116→  const handleResume = useCallback(() => gameRef.current?.resume(), []);
+  1117→  const handleRestart = useCallback(() => {
+  1118→    setDeathStats(null);
+  1119→    gameRef.current?.setPrimary(loadoutId);
+  1120→    gameRef.current?.restart();
+  1121→    if (isHostRef.current) netRef.current?.requestRestart();
+  1122→  }, [loadoutId]);
+  1123→
+  1124→  const toggleMute = useCallback(() => {
+  1125→    if (gameRef.current) setMuted(gameRef.current.toggleMute());
+  1126→  }, []);
+  1127→
+  1128→  // ------------------------------------------------------- multiplayer UI
+  1129→
+  1130→  // live refs + derived lobby values (used by net callbacks and the lobby UI)
+  1131→  const lobbyPlayersRef = useRef<LobbyPlayer[]>([]);
+  1132→  useEffect(() => {
+  1133→    lobbyPlayersRef.current = lobbyPlayers;
+  1134→  }, [lobbyPlayers]);
+  1135→  const me: LobbyPlayer | null =
+  1136→    lobbyPlayers.find((p) => p.id === netRef.current?.id) ?? null;
+  1137→  const meTeam: TeamSide = me?.team ?? 'red';
+  1138→  const iAmReady = !!me?.ready;
+  1139→  // the host may start only when EVERY operator in the room is ready
+  1140→  const allReady = lobbyPlayers.length > 0 && lobbyPlayers.every((p) => p.ready);
+  1141→  const notReadyCount = lobbyPlayers.filter((p) => !p.ready).length;
+  1142→  const redPlayers = lobbyPlayers.filter((p) => p.team === 'red');
+  1143→  const bluePlayers = lobbyPlayers.filter((p) => p.team === 'blue');
+  1144→  const roomCapacity = teamSize * 2;
+  1145→
+  1146→  const attachNetHandlers = useCallback(
+  1147→    (net: NetClient) => {
+  1148→      net.onLobby = (players, botsFlag, ts, tl) => {
+  1149→        if (mountedRef.current) {
+  1150→          setLobbyPlayers(players);
+  1151→          if (typeof ts === 'number') applyTeamSize(Math.min(10, Math.max(1, ts)) as TeamSize);
+  1152→          if (typeof tl === 'number') applyMatchLen(tl);
+  1153→        }
+  1154→        if (typeof botsFlag === 'boolean') applyBots(botsFlag);
+  1155→      };
+  1156→      net.onBots = (b) => {
+  1157→        if (mountedRef.current) applyBots(b);
+  1158→      };
+  1159→      net.onPromoted = (h) => {
+  1160→        isHostRef.current = h;
+  1161→        if (mountedRef.current) setIsHost(h);
+  1162→      };
+  1163→      net.onStart = () => {
+  1164→        const g = gameRef.current;
+  1165→        const n = netRef.current;
+  1166→        if (g && n) {
+  1167→          const roster = lobbyPlayersRef.current;
+  1168→          g.startMultiplayer(n, isHostRef.current ? 'host' : 'client', {
+  1169→            bots: botsRef.current,
+  1170→            teamSize: teamSizeRef.current,
+  1171→            team: roster.find((p) => p.id === n.id)?.team ?? 'red',
+  1172→            timeLimit: matchLenRef.current,
+  1173→            roster,
+  1174→          });
+  1175→        }
+  1176→      };
+  1177→      net.onStartError = (error) => {
+  1178→        if (mountedRef.current) setMpError(error);
+  1179→      };
+  1180→      net.onDisbanded = () => {
+  1181→        if (!mountedRef.current) return;
+  1182→        setScreen('menu');
+  1183→        setMpError('HOST DISCONNECTED — SQUAD DISBANDED');
+  1184→        setLobbyPlayers([]);
+  1185→        setRoomCode('');
+  1186→      };
+  1187→      net.onEnded = () => {
+  1188→        // the host sent everyone back to the lobby after a match
+  1189→        if (!mountedRef.current) return;
+  1190→        gameRef.current?.returnToLobby();
+  1191→        setMatchEnd(null);
+  1192→        setScreen('lobby');
+  1193→      };
+  1194→    },
+  1195→    [applyBots, applyTeamSize]
+  1196→  );
+  1197→
+  1198→  const handleCreateSquad = useCallback(async () => {
+  1199→    if (mpBusy) return;
+  1200→    const name = callsign.trim();
+  1201→    if (!name) {
+  1202→      setMpError('ENTER A CALLSIGN BEFORE CREATING A SERVER');
+  1203→      return;
+  1204→    }
+  1205→    setMpBusy(true);
+  1206→    setMpError('');
+  1207→    const net = new NetClient();
+  1208→    netRef.current = net;
+  1209→    attachNetHandlers(net);
+  1210→    try {
+  1211→      await net.waitReady();
+  1212→      const ack = await net.create(name, botsRef.current, teamSizeRef.current, matchLenRef.current);
+  1213→      if (!ack.ok) {
+  1214→        setMpError(ack.error ?? 'FAILED TO CREATE SQUAD');
+  1215→        net.disconnect();
+  1216→        netRef.current = null;
+  1217→        return;
+  1218→      }
+  1219→      isHostRef.current = true;
+  1220→      setIsHost(true);
+  1221→      setRoomCode(ack.code ?? '');
+  1222→      setLobbyPlayers(ack.players ?? []);
+  1223→      if (typeof ack.teamSize === 'number') {
+  1224→        applyTeamSize(Math.min(10, Math.max(1, Math.round(ack.teamSize))) as TeamSize);
+  1225→      }
+  1226→      if (typeof ack.bots === 'boolean') applyBots(ack.bots);
+  1227→      if (typeof ack.timeLimit === 'number') applyMatchLen(ack.timeLimit);
+  1228→      (window as unknown as { __net?: NetClient }).__net = net;
+  1229→      setScreen('lobby');
+  1230→    } catch (e) {
+  1231→      setMpError(e instanceof Error ? e.message : 'CONNECTION FAILED');
+  1232→      net.disconnect();
+  1233→      netRef.current = null;
+  1234→    } finally {
+  1235→      setMpBusy(false);
+  1236→    }
+  1237→  }, [callsign, attachNetHandlers, mpBusy, applyBots, applyTeamSize]);
+  1238→
+  1239→  const handleJoinSquad = useCallback(async () => {
+  1240→    if (mpBusy) return;
+  1241→    const name = callsign.trim();
+  1242→    if (!name) {
+  1243→      setMpError('ENTER A CALLSIGN BEFORE JOINING');
+  1244→      return;
+  1245→    }
+  1246→    const code = joinCode.trim().toUpperCase();
+  1247→    if (code.length < 4) {
+  1248→      setMpError('ENTER A VALID SQUAD CODE');
+  1249→      return;
+  1250→    }
+  1251→    setMpBusy(true);
+  1252→    setMpError('');
+  1253→    const net = new NetClient();
+  1254→    netRef.current = net;
+  1255→    attachNetHandlers(net);
+  1256→    try {
+  1257→      await net.waitReady();
+  1258→      const ack = await net.join(code, name);
+  1259→      if (!ack.ok) {
+  1260→        setMpError(ack.error ?? 'SQUAD NOT FOUND');
+  1261→        net.disconnect();
+  1262→        netRef.current = null;
+  1263→        return;
+  1264→      }
+  1265→      isHostRef.current = false;
+  1266→      setIsHost(false);
+  1267→      setRoomCode(ack.code ?? code);
+  1268→      setLobbyPlayers(ack.players ?? []);
+  1269→      if (typeof ack.teamSize === 'number') {
+  1270→        applyTeamSize(Math.min(10, Math.max(1, Math.round(ack.teamSize))) as TeamSize);
+  1271→      }
+  1272→      if (typeof ack.bots === 'boolean') applyBots(ack.bots);
+  1273→      if (typeof ack.timeLimit === 'number') applyMatchLen(ack.timeLimit);
+  1274→      (window as unknown as { __net?: NetClient }).__net = net;
+  1275→      setScreen('lobby');
+  1276→    } catch (e) {
+  1277→      setMpError(e instanceof Error ? e.message : 'CONNECTION FAILED');
+  1278→      net.disconnect();
+  1279→      netRef.current = null;
+  1280→    } finally {
+  1281→      setMpBusy(false);
+  1282→    }
+  1283→  }, [callsign, joinCode, attachNetHandlers, mpBusy, applyBots, applyTeamSize]);
+  1284→
+  1285→  const handleLobbyDeploy = useCallback(() => {
+  1286→    // server double-checks: start only fires when every operator is ready
+  1287→    netRef.current?.start();
+  1288→  }, []);
+  1289→
+  1290→  const handleTeamSwitch = useCallback((team: TeamSide) => {
+  1291→    if (me?.team === team) return;
+  1292→    netRef.current?.setTeam(team);
+  1293→  }, [me]);
+  1294→
+  1295→  const handleToggleReady = useCallback(() => {
+  1296→    netRef.current?.setReady(!iAmReady);
+  1297→  }, [iAmReady]);
+  1298→
+  1299→  const handleLeaveSquad = useCallback(() => {
+  1300→    netRef.current?.disconnect();
+  1301→    netRef.current = null;
+  1302→    gameRef.current?.leaveToMenu();
+  1303→    setScreen('menu');
+  1304→    setLobbyPlayers([]);
+  1305→    setRoomCode('');
+  1306→    setMpError('');
+  1307→  }, []);
+  1308→
+  1309→  const copyCode = useCallback(() => {
+  1310→    try {
+  1311→      void navigator.clipboard.writeText(roomCode);
+  1312→      setCopied(true);
+  1313→      window.setTimeout(() => setCopied(false), 1500);
+  1314→    } catch {
+  1315→      /* clipboard unavailable */
+  1316→    }
+  1317→  }, [roomCode]);
+  1318→
+  1319→  /** Host-only: flip the AI-bots room option (lobby, pre-start). */
+  1320→  const toggleBots = useCallback(() => {
+  1321→    if (!isHostRef.current) return;
+  1322→    const next = !botsRef.current;
+  1323→    applyBots(next);
+  1324→    netRef.current?.setBots(next);
+  1325→  }, [applyBots]);
+  1326→
+  1327→  /** Host-only: change the match time limit (lobby, pre-start). */
+  1328→  const setMatchLength = useCallback(
+  1329→    (seconds: number) => {
+  1330→      if (!isHostRef.current) return;
+  1331→      applyMatchLen(seconds);
+  1332→      netRef.current?.setTimeLimit(seconds);
+  1333→    },
+  1334→    [applyMatchLen]
+  1335→  );
+  1336→
+  1337→  /** Host: final whistle — reset scores/bots and redeploy everyone. */
+  1338→  const handlePlayAgain = useCallback(() => {
+  1339→    setDeathStats(null);
+  1340→    gameRef.current?.setPrimary(loadoutId);
+  1341→    gameRef.current?.restart();
+  1342→    if (isHostRef.current) netRef.current?.requestRestart();
+  1343→  }, [loadoutId]);
+  1344→
+  1345→  /** Host: take the squad back to the lobby (server resets the room). */
+  1346→  const handleEndToLobby = useCallback(() => {
+  1347→    netRef.current?.sendEnd(); // server answers with mp:ended → lobby for ALL
+  1348→  }, []);
+  1349→
+  1350→  // prune stale pips periodically
+  1351→  useEffect(() => {
+  1352→    const iv = window.setInterval(() => setPips((cur) => cur.slice(-6)), 2000);
+  1353→    return () => window.clearInterval(iv);
+  1354→  }, []);
+  1355→
+  1356→  const playing = phase === 'playing';
+  1357→  const hp = hud?.hp ?? 100;
+  1358→
+  1359→  return (
+  1360→    <div className="fixed inset-0 select-none overflow-hidden bg-black font-mono">
+  1361→      <div ref={containerRef} className="absolute inset-0" />
+  1362→
+  1363→      {/* ================================ HUD ================================ */}
+  1364→      {playing && hud && (
+  1365→        <div className="pointer-events-none absolute inset-0 text-white">
+  1366→          {/* click-to-capture overlay (multiplayer deploy) */}
+  1367→          {!hud.locked && (
+  1368→            <div
+  1369→              className="pointer-events-auto absolute inset-0 flex items-center justify-center bg-black/55"
+  1370→              onClick={() => gameRef.current?.requestLock()}
+  1371→            >
+  1372→              <div className="rounded-md border border-amber-400/40 bg-black/70 px-8 py-6 text-center">
+  1373→                <div className="text-lg font-bold tracking-[0.3em] text-amber-300">CLICK TO ENGAGE</div>
+  1374→                <div className="mt-1 text-[11px] tracking-[0.2em] text-white/60">
+  1375→                  CAPTURE MOUSE TO CONTROL YOUR OPERATOR
+  1376→                </div>
+  1377→              </div>
+  1378→            </div>
+  1379→          )}
+  1380→
+  1381→          {/* compass */}
+  1382→          <div
+  1383→            className="absolute left-1/2 top-3 -translate-x-1/2"
+  1384→            style={isTouchDevice ? { transform: 'translateX(-50%) scale(0.78)', transformOrigin: 'top center' } : undefined}
+  1385→          >
+  1386→            <Compass hud={hud} pips={pips} />
+  1387→            {hud.teamMode && (
+  1388→              <div className="mx-auto mt-1.5">
+  1389→                {/* match header: RED kills vs BLUE kills around the match clock */}
+  1390→                <div className="flex w-[430px] max-w-[82vw] items-stretch justify-center overflow-hidden rounded-sm border border-white/15 bg-black/60 shadow-[0_2px_10px_rgba(0,0,0,0.5)] backdrop-blur-[2px]">
+  1391→                  <div className="flex flex-1 items-center justify-end gap-2.5 bg-red-950/50 px-3.5 py-1.5">
+  1392→                    <span className="text-[10px] font-bold tracking-[0.3em] text-red-300/80">RED</span>
+  1393→                    <span className="text-2xl font-black tabular-nums leading-none text-red-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
+  1394→                      {hud.teamRed}
+  1395→                    </span>
+  1396→                  </div>
+  1397→                  <div className="flex min-w-[92px] flex-col items-center justify-center border-x border-white/10 px-3 py-1">
+  1398→                    <span className="text-[8px] tracking-[0.3em] text-white/40">TIME LEFT</span>
+  1399→                    <span
+  1400→                      className={`text-lg font-black tabular-nums leading-none ${
+
+[showing lines 701-1400 of 2599; use offset=1401 with limit to continue reading]

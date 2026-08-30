@@ -188,3 +188,20 @@ Work Log:
 Stage Summary:
 - Game is now fully playable on phones/tablets in landscape: analog stick, drag-look, and every action as an on-screen button; menus/HUD scale for small screens; desktop experience untouched.
 - Same feature parity on mobile: solo survival, multiplayer rooms, scoreboard, pause, weapon slots, knife, reload, sprint, crouch, jump.
+
+---
+Task ID: 10
+Agent: main (Z.ai Code)
+Task: In-pause settings + adjustable button size / display size + drag-and-drop control layout (COD Mobile style)
+
+Work Log:
+- engine.ts: GameSettings extended with touchSens (0.3-2.5 touch look multiplier), hudScale (0.7-1.4 HUD/display size), btnScale (0.7-1.6), btnOpacity (0.3-1), layout: Record<string, PadPos> (percent anchors); new exported type PadPos {x,y} (percent of screen). applySettings() clamps+applies touchSens; addLook() now uses touchSens instead of the shared mouse sensitivity. All persisted automatically via the existing sandstorm_settings_v1 localStorage merge.
+- GameShell.tsx touch pad rebuilt data-driven: ControlId registry (stick, fire, ads, jump, crouch, reload, slots, sprint, fireLeft, pause, scoreboard) + PAD_DEFAULTS (percent anchors tuned to match the old pixel layout 1:1 on 844x390 — verified fire lands at 93%/83.3%) + PAD_SIZES. Every control now positions via left/top % with translate(-50%,-50%), scales with btnScale (stick knob scales too) and fades with btnOpacity. Weapon slots move as ONE group. TouchBtn gained `inert` prop (editor visuals, pointer-events-none, no game calls); TouchStick parameterized (size/opacity/style).
+- NEW DragAnchor + editing branch in TouchControls: layout editor renders all 11 controls as dashed-amber-outline draggable chips (real pointer capture, delta→percent, clamped 4-96/5-95); look surface + gameplay handlers disabled while editing.
+- NEW full-screen CONTROL LAYOUT EDITOR overlay (z-40): instruction pill, live BUTTON SIZE + OPACITY sliders, RESET (draft-only), CANCEL (returns to pause/menu untouched), SAVE LAYOUT (persists layout+scale+opacity). Opens from SETTINGS panel (TOUCH PAD section, touch devices); works from main menu AND mid-match pause.
+- Settings panel (same one reachable from main menu AND now prominently from PAUSE via amber "⚙ SETTINGS — GRAPHICS · AUDIO · DISPLAY · CONTROL LAYOUT" button): new DISPLAY section — HUD / DISPLAY SIZE slider (scales the ENTIRE in-game HUD: compass, score, minimap, ammo, feeds, scoreboard) applied as CSS `zoom` on a wrapper INSIDE the HUD layer but OUTSIDE the touch pad (pad keeps its own size control); new TOUCH PAD section (touch only) — BUTTON SIZE, BUTTON OPACITY, CUSTOMIZE BUTTON LAYOUT; CONTROLS section adds TOUCH LOOK SENSITIVITY (touch only).
+- Verified E2E with agent-browser: DESKTOP — deploy→ESC→pause shows amber settings button→panel shows DISPLAY only (touch sections correctly hidden), HUD size 1.3 → live zoom=1.3 on wrapper while playing, survives reload (localStorage); firing + HUD normal at 100%. MOBILE (iPhone 14 UA + 844x390): settings panel shows TOUCH LOOK SENSITIVITY/BUTTON SIZE/OPACITY/CUSTOMIZE; editor renders 11 dashed controls; real-mouse drag moved FIRE (93,83.3)→(80.6,69.2) exactly as computed; SAVE persisted {fire:{80.6,69.2}, btnScale:1.4}; play pad rendered FIRE at saved spot with 120px diameter (86×1.4) + left fire 84px; reload→editor shows persisted layout; RESET restores factory positions in draft only (saved layout untouched until SAVE); CANCEL returns to pause; overlap case confirmed as user-stackable (R over FIRE) not a bug; gameplay regression: left FIRE hold drained 30→27 ammo, drag-look yaw 0.46→0.91, joystick moved player +1.47m. Lint clean, zero page errors.
+
+Stage Summary:
+- PAUSE menu now has a prominent full SETTINGS entry; settings work identically from menu and mid-match pause.
+- Players can resize the whole display (HUD scale 70-140%), resize/fade every touch button (70-160% / 30-100%), and drag ANY control anywhere on screen — exactly like COD Mobile's control customization — with per-device persistence, RESET, and safe CANCEL.

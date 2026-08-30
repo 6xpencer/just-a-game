@@ -17,6 +17,7 @@ import {
   type GameSettings,
   type HudSnapshot,
   type MatchResult,
+  type PadPos,
   type QualityPreset,
   type RadarDot,
   type TeamSide,
@@ -326,6 +327,7 @@ function TouchBtn({
   tone = 'default',
   className = '',
   style,
+  inert = false,
 }: {
   label: ReactNode;
   size: number;
@@ -334,6 +336,8 @@ function TouchBtn({
   tone?: 'default' | 'fire' | 'ads' | 'active';
   className?: string;
   style?: CSSProperties;
+  /** layout-editor mode: purely visual — never captures pointers */
+  inert?: boolean;
 }) {
   const [held, setHeld] = useState(false);
   const toneCls =
@@ -352,27 +356,33 @@ function TouchBtn({
     <button
       type="button"
       style={{ width: size, height: size, touchAction: 'none', ...style }}
-      className={`pointer-events-auto flex select-none items-center justify-center rounded-full border-2 font-bold tracking-widest backdrop-blur-[2px] transition-colors ${toneCls} ${className}`}
-      onPointerDown={(e) => {
-        e.preventDefault();
-        try {
-          e.currentTarget.setPointerCapture(e.pointerId);
-        } catch {
-          /* ignore */
-        }
-        setHeld(true);
-        onDown?.();
-      }}
-      onPointerUp={() => {
-        if (!held) return;
-        setHeld(false);
-        onUp?.();
-      }}
-      onPointerCancel={() => {
-        if (!held) return;
-        setHeld(false);
-        onUp?.();
-      }}
+      className={`flex select-none items-center justify-center rounded-full border-2 font-bold tracking-widest backdrop-blur-[2px] transition-colors ${
+        inert ? 'pointer-events-none' : 'pointer-events-auto'
+      } ${toneCls} ${className}`}
+      {...(inert
+        ? {}
+        : {
+            onPointerDown: (e: ReactPointerEvent) => {
+              e.preventDefault();
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                /* ignore */
+              }
+              setHeld(true);
+              onDown?.();
+            },
+            onPointerUp: () => {
+              if (!held) return;
+              setHeld(false);
+              onUp?.();
+            },
+            onPointerCancel: () => {
+              if (!held) return;
+              setHeld(false);
+              onUp?.();
+            },
+          })}
       onContextMenu={(e) => e.preventDefault()}
     >
       {label}
@@ -380,16 +390,26 @@ function TouchBtn({
   );
 }
 
-/** Analog movement stick (left thumb). Fixed base, floating knob. */
-function TouchStick({ game }: { game: Game }) {
+/** Analog movement stick (left thumb). Percent-anchored, scalable base, floating knob. */
+function TouchStick({
+  game,
+  size = 128,
+  opacity = 1,
+  style,
+}: {
+  game?: Game;
+  size?: number;
+  opacity?: number;
+  style?: CSSProperties;
+}) {
   const baseRef = useRef<HTMLDivElement | null>(null);
   const pidRef = useRef<number | null>(null);
   const [knob, setKnob] = useState({ x: 0, y: 0 });
-  const SIZE = 128;
+  const knobW = Math.round(54 * (size / 128));
 
   const apply = (e: ReactPointerEvent) => {
     const el = baseRef.current;
-    if (!el) return;
+    if (!el || !game) return;
     const r = el.getBoundingClientRect();
     const cx = r.left + r.width / 2;
     const cy = r.top + r.height / 2;
@@ -409,14 +429,14 @@ function TouchStick({ game }: { game: Game }) {
     if (pidRef.current !== e.pointerId) return;
     pidRef.current = null;
     setKnob({ x: 0, y: 0 });
-    game.setMoveAxis(0, 0);
+    game?.setMoveAxis(0, 0);
   };
 
   return (
     <div
       ref={baseRef}
       className="pointer-events-auto absolute select-none rounded-full border-2 border-white/25 bg-black/30 backdrop-blur-[1px]"
-      style={{ width: SIZE, height: SIZE, left: 18, bottom: 18, touchAction: 'none' }}
+      style={{ width: size, height: size, opacity, touchAction: 'none', ...style }}
       onPointerDown={(e) => {
         e.preventDefault();
         pidRef.current = e.pointerId;
@@ -437,10 +457,10 @@ function TouchStick({ game }: { game: Game }) {
       <div
         className="absolute rounded-full border-2 border-white/70 bg-white/25"
         style={{
-          width: 54,
-          height: 54,
-          left: SIZE / 2 - 27 + knob.x,
-          top: SIZE / 2 - 27 + knob.y,
+          width: knobW,
+          height: knobW,
+          left: size / 2 - knobW / 2 + knob.x,
+          top: size / 2 - knobW / 2 + knob.y,
         }}
       />
       <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[9px] tracking-[0.3em] text-white/35">
@@ -486,112 +506,246 @@ function TouchLook({ game }: { game: Game }) {
   );
 }
 
-/** Full touch control pad: stick, look area, fire/aim/move buttons. */
-function TouchControls({ game, hud }: { game: Game; hud: HudSnapshot }) {
+// ------------------------------------------------------------ pad layout
+
+/** Every draggable control on the touch pad. */
+type ControlId =
+  | 'stick'
+  | 'fire'
+  | 'ads'
+  | 'jump'
+  | 'crouch'
+  | 'reload'
+  | 'slots'
+  | 'sprint'
+  | 'fireLeft'
+  | 'pause'
+  | 'scoreboard';
+
+/** Default pad layout — percent anchors of each control's CENTER
+ *  (tuned on an 844x390 landscape phone reference). */
+const PAD_DEFAULTS: Record<ControlId, PadPos> = {
+  stick: { x: 9.7, y: 79 },
+  fire: { x: 93, y: 83.3 },
+  ads: { x: 82.8, y: 84.4 },
+  jump: { x: 94.1, y: 61 },
+  crouch: { x: 86, y: 65.1 },
+  reload: { x: 78.3, y: 69 },
+  slots: { x: 89, y: 44.4 },
+  sprint: { x: 5.6, y: 52.6 },
+  fireLeft: { x: 5.9, y: 34.4 },
+  pause: { x: 96.4, y: 7.7 },
+  scoreboard: { x: 90.8, y: 7.7 },
+};
+
+/** Base button diameters before btnScale is applied. */
+const PAD_SIZES: Record<ControlId, number> = {
+  stick: 128,
+  fire: 86,
+  ads: 62,
+  jump: 56,
+  crouch: 56,
+  reload: 50,
+  slots: 42,
+  sprint: 54,
+  fireLeft: 60,
+  pause: 40,
+  scoreboard: 40,
+};
+
+const clampPct = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+
+/** Layout-editor drag wrapper — percent-anchored, captures the pointer and
+ *  reports the new percent position while dragging (CoD Mobile style). */
+function DragAnchor({
+  pos,
+  onMove,
+  children,
+}: {
+  pos: PadPos;
+  onMove: (x: number, y: number) => void;
+  children: ReactNode;
+}) {
+  const drag = useRef<{ pid: number; sx: number; sy: number; ox: number; oy: number } | null>(null);
+  const down = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    drag.current = { pid: e.pointerId, sx: e.clientX, sy: e.clientY, ox: pos.x, oy: pos.y };
+  };
+  const move = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    if (!d || d.pid !== e.pointerId) return;
+    const nx = d.ox + ((e.clientX - d.sx) / window.innerWidth) * 100;
+    const ny = d.oy + ((e.clientY - d.sy) / window.innerHeight) * 100;
+    onMove(clampPct(nx, 4, 96), clampPct(ny, 5, 95));
+  };
+  const up = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (drag.current?.pid === e.pointerId) drag.current = null;
+  };
+  return (
+    <div
+      className="pointer-events-auto absolute cursor-move rounded-2xl outline-2 outline-dashed outline-amber-300/70"
+      style={{ left: `${pos.x}%`, top: `${pos.y}%`, transform: 'translate(-50%, -50%)', touchAction: 'none' }}
+      onPointerDown={down}
+      onPointerMove={move}
+      onPointerUp={up}
+      onPointerCancel={up}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {children}
+    </div>
+  );
+}
+
+const SLOT_DEFS: Array<{ i: number; label: string }> = [
+  { i: 0, label: '1' },
+  { i: 1, label: '2' },
+  { i: 2, label: '3' },
+];
+
+/** Full touch control pad: stick, look area, fire/aim/move buttons.
+ *  Every control is percent-anchored (movable via the layout editor),
+ *  scalable via btnScale and translucent via btnOpacity. */
+function TouchControls({
+  game,
+  hud,
+  layout = {},
+  btnScale = 1,
+  btnOpacity = 0.9,
+  editing = false,
+  onMove,
+}: {
+  game?: Game;
+  hud?: HudSnapshot;
+  layout?: Record<string, PadPos>;
+  btnScale?: number;
+  btnOpacity?: number;
+  editing?: boolean;
+  onMove?: (id: ControlId, x: number, y: number) => void;
+}) {
   const [crouched, setCrouched] = useState(false);
-  const slots: Array<{ i: number; label: string }> = [
-    { i: 0, label: '1' },
-    { i: 1, label: '2' },
-    { i: 2, label: '3' },
+  const pos = (id: ControlId): PadPos => layout[id] ?? PAD_DEFAULTS[id];
+  const sz = (id: ControlId) => Math.round(PAD_SIZES[id] * btnScale);
+  const place = (id: ControlId): CSSProperties => {
+    const p = pos(id);
+    return { left: `${p.x}%`, top: `${p.y}%`, transform: 'translate(-50%, -50%)' };
+  };
+
+  // gameplay actions per control (edit mode never calls these)
+  const actions: Partial<Record<ControlId, { onDown?: () => void; onUp?: () => void }>> = {
+    fire: { onDown: () => game?.setFireHeld(true), onUp: () => game?.setFireHeld(false) },
+    fireLeft: { onDown: () => game?.setFireHeld(true), onUp: () => game?.setFireHeld(false) },
+    ads: { onDown: () => game?.setAdsHeld(true), onUp: () => game?.setAdsHeld(false) },
+    jump: { onDown: () => game?.queueJump() },
+    crouch: {
+      onDown: () => {
+        const next = !crouched;
+        setCrouched(next);
+        game?.setCrouch(next);
+      },
+    },
+    reload: { onDown: () => game?.queueReload() },
+    sprint: { onDown: () => game?.setSprint(true), onUp: () => game?.setSprint(false) },
+    pause: { onDown: () => game?.pauseGame() },
+    scoreboard: { onDown: () => game?.setScoreboard(true), onUp: () => game?.setScoreboard(false) },
+  };
+
+  const btnMeta: Array<{
+    id: ControlId;
+    label: ReactNode;
+    tone: 'default' | 'fire' | 'ads' | 'active';
+    cls?: string;
+  }> = [
+    { id: 'fire', label: <span className="text-sm">FIRE</span>, tone: 'fire' },
+    { id: 'ads', label: <span className="text-xs">ADS</span>, tone: 'ads' },
+    { id: 'jump', label: <span className="text-xs">JUMP</span>, tone: 'default' },
+    { id: 'crouch', label: <span className="text-xs">CROUCH</span>, tone: crouched ? 'active' : 'default', cls: '!text-[9px]' },
+    { id: 'reload', label: <span className="text-xs">R</span>, tone: 'default' },
+    { id: 'sprint', label: <span className="text-[10px]">SPRINT</span>, tone: 'default', cls: '!text-[8px]' },
+    { id: 'fireLeft', label: <span className="text-[10px]">FIRE</span>, tone: 'fire' },
+    { id: 'pause', label: <span className="text-[10px]">II</span>, tone: 'default' },
+    { id: 'scoreboard', label: <span className="text-[9px]">TAB</span>, tone: 'default', cls: '!text-[8px]' },
   ];
+
+  // ------------------------------------------------------- layout editor
+  if (editing) {
+    const knobW = Math.round(54 * (sz('stick') / 128));
+    return (
+      <div className="absolute inset-0" style={{ touchAction: 'none' }}>
+        {btnMeta.map((m) => (
+          <DragAnchor
+            key={m.id}
+            pos={pos(m.id)}
+            onMove={(x, y) => onMove?.(m.id, x, y)}
+          >
+            <TouchBtn inert size={sz(m.id)} tone={m.tone} label={m.label} className={m.cls ?? ''} />
+          </DragAnchor>
+        ))}
+        {/* movement stick (editor lookalike, whole base is draggable) */}
+        <DragAnchor pos={pos('stick')} onMove={(x, y) => onMove?.('stick', x, y)}>
+          <div
+            className="pointer-events-none relative flex items-center justify-center rounded-full border-2 border-white/25 bg-black/30"
+            style={{ width: sz('stick'), height: sz('stick'), opacity: btnOpacity }}
+          >
+            <div
+              className="absolute left-1/2 top-1/2 rounded-full border-2 border-white/70 bg-white/25"
+              style={{ width: knobW, height: knobW, transform: 'translate(-50%, -50%)' }}
+            />
+            <span className="text-[9px] tracking-[0.3em] text-white/35">MOVE</span>
+          </div>
+        </DragAnchor>
+        {/* weapon slots — one draggable group */}
+        <DragAnchor pos={pos('slots')} onMove={(x, y) => onMove?.('slots', x, y)}>
+          <div className="pointer-events-none flex gap-2" style={{ opacity: btnOpacity }}>
+            {SLOT_DEFS.map((sl) => (
+              <TouchBtn
+                key={sl.i}
+                inert
+                size={sz('slots')}
+                label={<span className="text-[11px]">{sl.label}</span>}
+              />
+            ))}
+          </div>
+        </DragAnchor>
+      </div>
+    );
+  }
+
+  // ---------------------------------------------------------- play mode
   return (
     <div className="absolute inset-0" style={{ touchAction: 'none' }}>
-      <TouchLook game={game} />
-      <TouchStick game={game} />
+      <TouchLook game={game!} />
+      <TouchStick game={game} size={sz('stick')} opacity={btnOpacity} style={place('stick')} />
 
-      {/* right cluster */}
-      <TouchBtn
-        label={<span className="text-sm">FIRE</span>}
-        size={86}
-        tone="fire"
-        className="absolute"
-        style={{ right: 16, bottom: 22 }}
-        onDown={() => game.setFireHeld(true)}
-        onUp={() => game.setFireHeld(false)}
-      />
-      <TouchBtn
-        label={<span className="text-xs">ADS</span>}
-        size={62}
-        tone="ads"
-        className="absolute"
-        style={{ right: 114, bottom: 30 }}
-        onDown={() => game.setAdsHeld(true)}
-        onUp={() => game.setAdsHeld(false)}
-      />
-      <TouchBtn
-        label={<span className="text-xs">JUMP</span>}
-        size={56}
-        className="absolute"
-        style={{ right: 22, bottom: 124 }}
-        onDown={() => game.queueJump()}
-      />
-      <TouchBtn
-        label={<span className="text-xs">CROUCH</span>}
-        size={56}
-        tone={crouched ? 'active' : 'default'}
-        className="absolute !text-[9px]"
-        style={{ right: 90, bottom: 108 }}
-        onDown={() => {
-          const next = !crouched;
-          setCrouched(next);
-          game.setCrouch(next);
-        }}
-      />
-      <TouchBtn
-        label={<span className="text-xs">R</span>}
-        size={50}
-        className="absolute"
-        style={{ right: 158, bottom: 96 }}
-        onDown={() => game.queueReload()}
-      />
-      {/* weapon slots */}
-      <div className="pointer-events-auto absolute flex gap-2" style={{ right: 22, bottom: 196 }}>
-        {slots.map((s) => (
+      {btnMeta.map((m) => (
+        <TouchBtn
+          key={m.id}
+          label={m.label}
+          size={sz(m.id)}
+          tone={m.tone}
+          className={`absolute ${m.cls ?? ''}`}
+          style={{ ...place(m.id), opacity: btnOpacity }}
+          onDown={actions[m.id]?.onDown}
+          onUp={actions[m.id]?.onUp}
+        />
+      ))}
+
+      {/* weapon slots (moved as one group) */}
+      <div className="pointer-events-auto absolute flex gap-2" style={{ ...place('slots'), opacity: btnOpacity }}>
+        {SLOT_DEFS.map((sl) => (
           <TouchBtn
-            key={s.i}
-            label={<span className="text-[11px]">{s.label}</span>}
-            size={42}
-            tone={hud.weaponSlot === s.i ? 'active' : 'default'}
-            onDown={() => game.selectSlot(s.i)}
+            key={sl.i}
+            size={sz('slots')}
+            tone={hud?.weaponSlot === sl.i ? 'active' : 'default'}
+            label={<span className="text-[11px]">{sl.label}</span>}
+            onDown={() => game?.selectSlot(sl.i)}
           />
         ))}
       </div>
-
-      {/* left cluster: sprint hold + second fire (dual-thumb shooting) */}
-      <TouchBtn
-        label={<span className="text-[10px]">SPRINT</span>}
-        size={54}
-        className="absolute !text-[8px]"
-        style={{ left: 20, bottom: 158 }}
-        onDown={() => game.setSprint(true)}
-        onUp={() => game.setSprint(false)}
-      />
-      <TouchBtn
-        label={<span className="text-[10px]">FIRE</span>}
-        size={60}
-        tone="fire"
-        className="absolute"
-        style={{ left: 20, bottom: 226 }}
-        onDown={() => game.setFireHeld(true)}
-        onUp={() => game.setFireHeld(false)}
-      />
-
-      {/* top-right utility: pause + hold scoreboard */}
-      <TouchBtn
-        label={<span className="text-[10px]">II</span>}
-        size={40}
-        className="absolute"
-        style={{ right: 10, top: 10 }}
-        onDown={() => game.pauseGame()}
-      />
-      <TouchBtn
-        label={<span className="text-[9px]">TAB</span>}
-        size={40}
-        className="absolute !text-[8px]"
-        style={{ right: 58, top: 10 }}
-        onDown={() => game.setScoreboard(true)}
-        onUp={() => game.setScoreboard(false)}
-      />
     </div>
   );
 }
@@ -893,6 +1047,12 @@ export default function GameShell() {
   const [settings, setSettings] = useState<GameSettings>(DEFAULT_SETTINGS);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  // control-layout editor (CoD Mobile style drag & drop)
+  const [layoutEdit, setLayoutEdit] = useState(false);
+  const [draftLayout, setDraftLayout] = useState<Record<string, PadPos>>({});
+  const [draftScale, setDraftScale] = useState(1);
+  const [draftOpacity, setDraftOpacity] = useState(0.9);
+
   // loadout selection (persisted)
   const [loadoutId, setLoadoutId] = useState('m4a1');
 
@@ -1075,6 +1235,31 @@ export default function GameShell() {
 
   const updateSetting = useCallback(<K extends keyof GameSettings>(k: K, v: GameSettings[K]) => {
     setSettings((s) => ({ ...s, [k]: v }));
+  }, []);
+
+  // ------------------------------------------- control layout editor fns
+
+  const openLayoutEditor = useCallback(() => {
+    setDraftLayout({ ...settings.layout });
+    setDraftScale(settings.btnScale);
+    setDraftOpacity(settings.btnOpacity);
+    setSettingsOpen(false);
+    setLayoutEdit(true);
+  }, [settings]);
+
+  const moveDraft = useCallback((id: string, x: number, y: number) => {
+    setDraftLayout((d) => ({ ...d, [id]: { x, y } }));
+  }, []);
+
+  const saveLayout = useCallback(() => {
+    setSettings((s) => ({ ...s, layout: draftLayout, btnScale: draftScale, btnOpacity: draftOpacity }));
+    setLayoutEdit(false);
+  }, [draftLayout, draftScale, draftOpacity]);
+
+  const resetLayout = useCallback(() => {
+    setDraftLayout({});
+    setDraftScale(1);
+    setDraftOpacity(0.9);
   }, []);
 
   const applyBots = useCallback((b: boolean) => {
@@ -1378,6 +1563,11 @@ export default function GameShell() {
             </div>
           )}
 
+          {/* display-size wrapper — HUD SCALE setting scales the whole in-game display */}
+          <div
+            className="absolute inset-0"
+            style={settings.hudScale !== 1 ? { zoom: settings.hudScale } : undefined}
+          >
           {/* compass */}
           <div
             className="absolute left-1/2 top-3 -translate-x-1/2"
@@ -1651,10 +1841,18 @@ export default function GameShell() {
               AUDIO MUTED (M)
             </div>
           )}
+          </div>{/* /display-size wrapper */}
 
-          {/* touch control pad (phones / tablets) — sits above all HUD visuals */}
+          {/* touch control pad (phones / tablets) — sits above all HUD visuals,
+              movable/resizable via the layout editor */}
           {isTouchDevice && gameRef.current && (
-            <TouchControls game={gameRef.current} hud={hud} />
+            <TouchControls
+              game={gameRef.current}
+              hud={hud}
+              layout={settings.layout}
+              btnScale={settings.btnScale}
+              btnOpacity={settings.btnOpacity}
+            />
           )}
         </div>
       )}
@@ -2182,9 +2380,9 @@ export default function GameShell() {
               <button
                 type="button"
                 onClick={() => setSettingsOpen(true)}
-                className="mt-3 w-full cursor-pointer rounded border border-white/20 bg-transparent py-2 text-[12px] font-bold tracking-[0.25em] text-white hover:bg-white/10"
+                className="mt-3 w-full cursor-pointer rounded border border-amber-400/50 bg-amber-400/10 py-2.5 text-[12px] font-bold tracking-[0.22em] text-amber-300 transition-colors hover:bg-amber-400/20"
               >
-                SETTINGS — GRAPHICS · AUDIO · CONTROLS
+                ⚙ SETTINGS — GRAPHICS · AUDIO · DISPLAY · CONTROL LAYOUT
               </button>
             </div>
             <div className="mt-6 flex flex-col gap-3">
@@ -2438,6 +2636,95 @@ export default function GameShell() {
               />
               INVERT Y-AXIS
             </label>
+            {isTouchDevice && (
+              <div className="mt-3">
+                <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                  <span>TOUCH LOOK SENSITIVITY</span>
+                  <span>{settings.touchSens.toFixed(2)}</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.3}
+                  max={2.5}
+                  step={0.05}
+                  value={settings.touchSens}
+                  onChange={(e) => updateSetting('touchSens', Number(e.target.value))}
+                  className="h-2 w-full cursor-pointer accent-amber-400"
+                  aria-label="Touch look sensitivity"
+                />
+              </div>
+            )}
+
+            {/* DISPLAY — whole-HUD size (desktop + mobile) */}
+            <div className="mt-5 text-[10px] tracking-[0.3em] text-white/40">DISPLAY</div>
+            <div className="mt-2">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>HUD / DISPLAY SIZE</span>
+                <span>{Math.round(settings.hudScale * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0.7}
+                max={1.4}
+                step={0.05}
+                value={settings.hudScale}
+                onChange={(e) => updateSetting('hudScale', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="HUD display size"
+              />
+              <div className="mt-1 text-[10px] tracking-widest text-white/35">
+                SCALES THE WHOLE IN-GAME DISPLAY — COMPASS · MAP · AMMO · FEED
+              </div>
+            </div>
+
+            {/* TOUCH PAD — button size / opacity / drag & drop layout (touch devices) */}
+            {isTouchDevice && (
+              <>
+                <div className="mt-5 text-[10px] tracking-[0.3em] text-white/40">TOUCH PAD</div>
+                <div className="mt-2">
+                  <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                    <span>BUTTON SIZE</span>
+                    <span>{Math.round(settings.btnScale * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.7}
+                    max={1.6}
+                    step={0.05}
+                    value={settings.btnScale}
+                    onChange={(e) => updateSetting('btnScale', Number(e.target.value))}
+                    className="h-2 w-full cursor-pointer accent-amber-400"
+                    aria-label="Touch button size"
+                  />
+                </div>
+                <div className="mt-3">
+                  <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                    <span>BUTTON OPACITY</span>
+                    <span>{Math.round(settings.btnOpacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.3}
+                    max={1}
+                    step={0.05}
+                    value={settings.btnOpacity}
+                    onChange={(e) => updateSetting('btnOpacity', Number(e.target.value))}
+                    className="h-2 w-full cursor-pointer accent-amber-400"
+                    aria-label="Touch button opacity"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={openLayoutEditor}
+                  className="mt-3 w-full cursor-pointer rounded border border-amber-400/50 bg-amber-400/10 py-2.5 text-[12px] font-bold tracking-[0.22em] text-amber-300 transition-colors hover:bg-amber-400/20"
+                >
+                  ✥ CUSTOMIZE BUTTON LAYOUT — DRAG &amp; DROP
+                </button>
+                <div className="mt-1 text-center text-[10px] tracking-widest text-white/35">
+                  MOVE ANY BUTTON ANYWHERE — SAVE KEEPS IT ON THIS DEVICE
+                </div>
+              </>
+            )}
 
             {/* VIEW & AUDIO */}
             <div className="mt-5 text-[10px] tracking-[0.3em] text-white/40">VIEW &amp; AUDIO</div>
@@ -2545,6 +2832,76 @@ export default function GameShell() {
             <div className="mt-3 text-center text-[10px] tracking-widest text-white/35">
               SETTINGS APPLY INSTANTLY AND ARE SAVED ON THIS DEVICE
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================== CONTROL LAYOUT EDITOR ====================== */}
+      {layoutEdit && (
+        <div className="absolute inset-0 z-40 bg-[radial-gradient(ellipse_at_center,rgba(38,32,18,0.94),rgba(5,5,4,0.98))] text-white">
+          {/* draggable pad preview */}
+          <TouchControls
+            editing
+            layout={draftLayout}
+            btnScale={draftScale}
+            btnOpacity={draftOpacity}
+            onMove={moveDraft}
+          />
+
+          {/* instruction pill */}
+          <div className="pointer-events-none absolute left-1/2 top-2.5 -translate-x-1/2 rounded-full border border-amber-400/40 bg-black/80 px-4 py-1.5 text-center text-[10px] font-bold tracking-[0.3em] text-amber-300">
+            ✥ CUSTOMIZE LAYOUT — DRAG ANY CONTROL TO MOVE IT
+          </div>
+
+          {/* editor toolbar: size / opacity sliders + save & reset */}
+          <div className="absolute bottom-2 left-1/2 flex w-[min(96vw,720px)] -translate-x-1/2 flex-wrap items-center justify-center gap-x-4 gap-y-1.5 rounded-lg border border-white/15 bg-black/85 px-4 py-2">
+            <label className="flex items-center gap-2 text-[10px] tracking-[0.2em] text-white/70">
+              <span className="whitespace-nowrap">SIZE {Math.round(draftScale * 100)}%</span>
+              <input
+                type="range"
+                min={0.7}
+                max={1.6}
+                step={0.05}
+                value={draftScale}
+                onChange={(e) => setDraftScale(Number(e.target.value))}
+                className="h-2 w-28 cursor-pointer accent-amber-400"
+                aria-label="Editor button size"
+              />
+            </label>
+            <label className="flex items-center gap-2 text-[10px] tracking-[0.2em] text-white/70">
+              <span className="whitespace-nowrap">OPACITY {Math.round(draftOpacity * 100)}%</span>
+              <input
+                type="range"
+                min={0.3}
+                max={1}
+                step={0.05}
+                value={draftOpacity}
+                onChange={(e) => setDraftOpacity(Number(e.target.value))}
+                className="h-2 w-28 cursor-pointer accent-amber-400"
+                aria-label="Editor button opacity"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={resetLayout}
+              className="cursor-pointer rounded border border-white/25 px-3 py-1.5 text-[10px] font-bold tracking-[0.2em] text-white/80 hover:bg-white/10"
+            >
+              RESET
+            </button>
+            <button
+              type="button"
+              onClick={() => setLayoutEdit(false)}
+              className="cursor-pointer rounded border border-white/25 px-3 py-1.5 text-[10px] font-bold tracking-[0.2em] text-white/80 hover:bg-white/10"
+            >
+              CANCEL
+            </button>
+            <button
+              type="button"
+              onClick={saveLayout}
+              className="cursor-pointer rounded bg-amber-400 px-4 py-1.5 text-[10px] font-bold tracking-[0.2em] text-black hover:bg-amber-300"
+            >
+              SAVE LAYOUT
+            </button>
           </div>
         </div>
       )}

@@ -65,9 +65,12 @@ export type TeamSide = 'red' | 'blue';
 
 export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
 
+export type PadPos = { x: number; y: number }; // percent of screen (0-100)
+
 /** User-adjustable settings (settings menu, persisted in localStorage). */
 export interface GameSettings {
-  sensitivity: number; // 0.2 .. 3
+  sensitivity: number; // 0.2 .. 3 (mouse)
+  touchSens: number; // 0.3 .. 2.5 (touch drag look)
   invertY: boolean;
   fov: number; // 60 .. 110
   volume: number; // 0 .. 1
@@ -75,10 +78,15 @@ export interface GameSettings {
   shadows: boolean;
   renderDistance: number; // meters (fog curtain + camera far)
   showFps: boolean;
+  hudScale: number; // 0.7 .. 1.4 — HUD / display size (UI layer)
+  btnScale: number; // 0.7 .. 1.6 — touch button size (UI layer)
+  btnOpacity: number; // 0.3 .. 1 — touch button opacity (UI layer)
+  layout: Record<string, PadPos>; // touch pad layout, percent anchors (UI layer)
 }
 
 export const DEFAULT_SETTINGS: GameSettings = {
   sensitivity: 1,
+  touchSens: 1,
   invertY: false,
   fov: 74,
   volume: 0.55,
@@ -86,6 +94,10 @@ export const DEFAULT_SETTINGS: GameSettings = {
   shadows: true,
   renderDistance: 235,
   showFps: false,
+  hudScale: 1,
+  btnScale: 1,
+  btnOpacity: 0.9,
+  layout: {},
 };
 
 const QUALITY_PRESETS: Record<QualityPreset, { pixelRatio: number; shadowSize: number }> = {
@@ -281,6 +293,7 @@ export class Game {
   private lookDX = 0;
   private lookDY = 0;
   sensitivity = 1;
+  private touchSens = 1;
   private invertY = false;
   private baseFov = DEFAULT_FOV;
 
@@ -694,11 +707,11 @@ export class Game {
     this.adsHeld = v;
   }
 
-  /** Camera look from a touch drag (pixel deltas). */
+  /** Camera look from a touch drag (pixel deltas). Uses the touch-sens setting. */
   addLook(dxPx: number, dyPx: number) {
     if (this.phase !== 'playing') return;
     const adsMul = THREE.MathUtils.lerp(1, 0.55, this.weapon.adsT);
-    const s = 0.0021 * this.sensitivity * adsMul * 1.45; // touch needs a touch more
+    const s = 0.0021 * this.touchSens * adsMul * 1.45; // touch needs a touch more
     this.yaw -= dxPx * s;
     this.pitch -= dyPx * s * (this.invertY ? -1 : 1);
     this.pitch = THREE.MathUtils.clamp(this.pitch, -1.45, 1.45);
@@ -742,6 +755,7 @@ export class Game {
   /** Live-apply the settings menu (called on every change). */
   applySettings(s: GameSettings) {
     this.sensitivity = Math.max(0.1, s.sensitivity);
+    this.touchSens = THREE.MathUtils.clamp(s.touchSens || 1, 0.1, 4);
     this.invertY = s.invertY;
     this.baseFov = THREE.MathUtils.clamp(Math.round(s.fov), 55, 120);
     this.sfx.setVolume(s.volume);

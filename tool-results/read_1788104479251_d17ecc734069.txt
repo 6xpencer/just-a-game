@@ -1,0 +1,191 @@
+     1→# Project Worklog
+     2→
+     3→---
+     4→Task ID: 1
+     5→Agent: main (Z.ai Code)
+     6→Task: Build "Operation Sandstorm" — a 3D open-world FPS survival game (CoD Modern Warfare style) in Next.js 16 + Three.js
+     7→
+     8→Work Log:
+     9→- Inspected project scaffold (Next.js 16 App Router, shadcn/ui, Tailwind 4); installed `three` + `@types/three`.
+    10→- Created `src/game/audio.ts`: fully procedural WebAudio sound engine (layered noise-burst gunshots, distance-attenuated enemy fire, reload foley, hitmarkers, pickups, footsteps, heartbeat, boss roar, ambient wind). No audio assets needed.
+    11→- Created `src/game/world.ts`: 236x236m desert combat zone with permanent mid-day sun, procedural canvas textures (sand/concrete/metal), HQ building, warehouse, barracks, ruins, container yard, fuel depot, outposts, watchtowers, sandbag ring, jersey barriers, barrels, crates, palm/dead trees, distant hills, drifting clouds, road network. AABB collider system + slab-method raycast + circle resolution + walkable box tops + LOS checks.
+    12→- Created `src/game/weapon.ts`: M4A1-style viewmodel built from primitives (receiver, M-LOK handguard, red dot sight with emissive reticle, curved mag, stock, foregrip), overlay scene + camera, ADS blend (LMB), full-auto 800 RPM fire (RMB per spec), recoil (view kick + model kick), heat-based spread, reload timeline with mag-out/mag-in/bolt animation, breathing sway, movement bob, sprint pose, deploy animation, muzzle flash sprites + light, shell ejection pool.
+    13→- Created `src/game/entities.ts`: Enemy class (grunt/heavy/sniper variants with distinct stats, models, colors; wander/combat AI, strafing, burst fire, sniper laser telegraph, flinch, fall-death, fade-out), Boss class (JUGGERNAUT minigun / WARLORD DMR, level scaling, always hunting), Pickup (ammo/health with glow ring, blink expiry), TracerPool (traveling tracers), ImpactFX (dust/sparks/blood sprites), MuzzleLights pool.
+    14→- Created `src/game/engine.ts`: main Game class — pointer-lock FPS controller (WASD, Space jump, Shift sprint, C crouch, R reload, RMB fire, LMB ADS per spec), accel/friction movement, gravity + box-top standing, head bob, CoD-style health regen, hitscan combat vs head sphere/body cylinder with tracers/impacts/blood, score+kills+headshot bonus, kill feed events, respawn queue (55% chance = "not always"), boss scheduling (first at 70s, then every ~34s), boss death => unlock new enemy variant + spawn 2 (grunt→heavy→sniper), player death => unlock next variant too, ammo/health drops with pity system, localStorage best score, HUD snapshots at 10Hz, pause on pointer-lock loss, death cam, full restart.
+    15→- Created `src/components/game/GameShell.tsx` + wired `src/app/page.tsx`: CoD MW-style HUD (compass strip with fire pips, minimap canvas with radar dots, score/threat panel, kill feed with [HS] tags, boss health bar, segmented health bar, ammo block with reload bar, dynamic crosshair, hitmarker, damage vignette + directional indicators, center messages) plus Start/Pause/Death screens, sensitivity slider, mute toggle.
+    16→- Browser-verified end-to-end with agent-browser; found & fixed critical bug (camera rig never added to scene => view froze at origin) and visual issues (metallic viewmodel rendering black, washed-out sand, oversized hip pose).
+    17→- Verified in-browser: menu→deploy, mouse look + compass agreement, WASD movement, RMB full-auto (ammo drain), LMB ADS zoom with sight alignment, hitscan headshot kill (kills=1, score=150 incl. +50 HS bonus), enemy AI shooting player (HP 41), boss spawn + boss bar + death screen with stats, respawn queue refill, reload (24/150→30/144), lint + typecheck clean, no runtime errors.
+    18→
+    19→Stage Summary:
+    20→- All requested features implemented: 3D open world, FPS survival, death=>restart, scoring, random (not guaranteed) ammo drops, realistic M4, permanent daylight, occasional enemy respawn, bosses that unlock another kind of enemy on death (also on player death), CoD MW presentation.
+    21→- Artifacts: src/game/{audio,world,weapon,entities,engine}.ts, src/components/game/GameShell.tsx, src/app/page.tsx.
+    22→- Controls: WASD move, Space jump, Shift sprint, C crouch, R reload, RIGHT mouse = fire, LEFT mouse = aim, ESC pause, M mute.
+    23→
+    24→---
+    25→Task ID: 2
+    26→Agent: main (Z.ai Code)
+    27→Task: Make ALL enemies fire (not just boss) + add multiplayer (AI or co-op) with squad room codes
+    28→
+    29→Work Log:
+    30→- Fixed critical AI bug in src/game/entities.ts: enemies with moveWhileFire=true (grunts) could never accumulate aimT while moving, so the most common enemy NEVER fired. Now aim builds on the move (0.7x rate, 0.35 hip-ready floor) and grunts fire on the move with 0.65x accuracy penalty; stationary heavy/sniper logic unchanged.
+    31→- Refactored CombatCtx for multi-target combat: targets: CombatTarget[] (local player + squad mates), damageTarget(id,...) routing, recordShot(...) batching. Enemy + Boss now pick the nearest living combatant every 2-3.5s (targetIdx retarget) and route shots per-target.
+    32→- Added net mirror entities: RemoteEnemy/RemoteBoss (interpolated host snapshots, hitTest + death anim inherited) and RemotePlayer (friendly operator model + canvas nameplate with HP bar, walk anim).
+    33→- Created src/game/net.ts (socket.io-client via gateway /?XTransformPort=3003, polling-first transport): create/join rooms, lobby events, relays for e:snap / e:shots / e:die / pk:spawn / pk:gone, p:hit reports, aggregated mp:ps player states.
+    34→- Created mini-services/game-server (socket.io, port 3003, bun --hot): 5-char squad codes (A5ZXZ-style), max 4 players, host promotion pre-start, host-authoritative relays, 15Hz player-state aggregation, host-left disband, late-join into running operations.
+    35→- Engine (src/game/engine.ts): startMultiplayer(host|client), host-authoritative enemy sim (12Hz snapshots + batched shot FX), client hit reporting (p:hit -> host applies -> e:die attribution with kills/score/headshot), pickups with host-validated takes, MP death -> 4s auto redeploy (score persists), host keeps simulating while dead/backgrounded (no pause on blur for host), click-to-engage overlay when unlocked, squad HUD panel + ally radar dots, squad pause info (code, host-only RESTART relay, LEAVE SQUAD).
+    36→- GameShell UI: main menu now has DEPLOY SOLO + MULTIPLAYER; MP panel with callsign + CREATE SQUAD (generates code) / JOIN (enter code); squad lobby with big code, copy button, live operator list (2/4 verified), host START OPERATION / client waiting state; MP death overlay with redeploy countdown.
+    37→- Browser-verified end-to-end with 2 agent-browser sessions through the Caddy gateway (:81): create room -> join by code -> lobby 2/4 -> start -> both playing (host sim + client mirrors, 6 enemies synced); host enemy fired and damaged BOTH players (client via e:shots relay); client shots applied on host (enemy hp 100->32); client kill attributed (kills=1, score=150 incl. headshot bonus); late-join + host-left disband observed working.
+    38→- Verified solo combat after AI fix: pinned grunt in combat state fires and hits player (hp 100->82), RMB fire kills with headshot bonus (150 pts).
+    39→- Fixed during verification: (1) NetClient.start() now triggers host onStart locally (server only relays to others); (2) host no longer hard-pauses on pointer-lock loss/window blur (would freeze the whole co-op session); (3) socket.io transports polling->websocket order for proxy reliability.
+    40→
+    41→Stage Summary:
+    42→- All enemies (grunt/heavy/sniper + bosses) actively fire at the nearest player — solo AND multiplayer.
+    43→- Multiplayer co-op: AI enemies by default; "MULTIPLAYER" menu -> create squad (generate code) or join with code -> host starts -> shared open-world operation with synced enemies, shots, kills, pickups, squad HUD.
+    44→- Artifacts: src/game/{entities,net,engine}.ts (modified), src/game/net.ts (new), mini-services/game-server/{package.json,index.ts} (new), src/components/game/GameShell.tsx (menu/lobby/HUD).
+    45→- Controls unchanged: WASD move, Space jump, Shift sprint, C crouch, R reload, RIGHT mouse = fire, LEFT mouse = aim, ESC pause, M mute. Solo death -> restart with new enemy variant; MP death -> auto redeploy.
+    46→
+    47→---
+    48→Task ID: 3
+    49→Agent: main (Z.ai Code)
+    50→Task: User-requested multiplayer/UX overhaul — username gate, bots-or-no-bots server option, LMB fire / RMB aim swap, per-player name floats (PvP-aware), same-network no-database play, full settings menu with graphics options
+    51→
+    52→Work Log:
+    53→- Swapped mouse mapping in src/game/engine.ts: LEFT mouse = fire (full-auto), RIGHT mouse = aim (ADS); updated onMouseDown/onMouseUp, file header, and all UI control hints (main menu grid + HUD "LMB FIRE · RMB AIM").
+    54→- Added GameSettings system: engine.ts exports GameSettings/DEFAULT_SETTINGS/QualityPreset + Game.applySettings() (live-applies sensitivity, invert Y, FOV via baseFov replacing hardcoded BASE/ADS/SPRINT FOV constants, master volume, pixel-ratio presets low/med/high/ultra, shadows toggle, shadow map size, render distance -> world fog + camera.far). audio.ts gained setVolume/getVolume/applyGain; world.ts gained applyGraphics() (sun.castShadow toggle + shadowmap realloc + Fog near/far).
+    55→- Full SETTINGS modal in GameShell.tsx (openable from main menu AND pause menu): mouse sensitivity, invert Y, FOV 60-110, master volume, quality presets LOW/MEDIUM/HIGH/ULTRA, sun shadows toggle, render distance 120-380m, show-FPS toggle, reset defaults; persisted to localStorage sandstorm_settings_v1 and live-applied on every change. HUD gained fps counter (engine computes smoothed FPS in HudSnapshot) rendered when enabled.
+    56→- Username (callsign) gate: CREATE and JOIN both blocked with "ENTER A CALLSIGN BEFORE CREATING A SERVER / BEFORE JOINING" when empty; callsign persisted (sandstorm_callsign) and prefilled after reload — page reload returns to menu, user re-enters/reconfirms name and re-joins with code (verified).
+    57→- Bots-or-no-bots server option: game-server Room.bots (default true), mp:create passes bots, new mp:bots host-only toggle event (lobby, pre-start), JoinAck + mp:players payload carry bots; GameShell shows WITH BOTS / NO BOTS selector on the CREATE SERVER card (NO BOTS => "PVP ENABLED — NO AI HOSTILES") and a MATCH TYPE row in the lobby (host TOGGLE, client "SET BY HOST"), synced live to all clients (verified in 2 tabs).
+    58→- NO BOTS = PvP mode in engine: botsActive getter (solo always bots, MP honors room flag) guards spawnInitialEnemies + respawn queue + boss scheduling; onPlayerFire raycasts remote players (head/torso/hip spheres, 30/60 dmg) — clients report via sendPlayerHit (p:hit {tid,sx,sy,sz}) to host, host applies to itself or relays sendPkDmg (p:pkdmg, hostRelay'd) to the victim client which applies damage/direction in onNetPkDmg; verified both directions + kill -> auto redeploy in live 2-tab session.
+    59→- Name floats: RemotePlayer nameplate (canvas sprite, name + HP bar, drawn above head) now PvP-aware via setHostile() — friendly green vs hostile red, applied in onNetPlayersState from pvpActive.
+    60→- Same-network positioning: multiplayer labeled "Squad up on the same network... rooms live in memory on the match host — no accounts, no database"; socket.io room relay (mini-services/game-server :3003 via gateway XTransformPort) is in-memory only, no Prisma/DB involved; reload => disconnect => re-join with callsign+code.
+    61→- Browser-verified end-to-end (agent-browser through gateway :81, 2 tabs): settings live-apply (fov 90 -> baseFov/camera.far 325, ultra pixel ratio, localStorage persist), both callsign gates error correctly, NO BOTS create -> lobby "NO BOTS — PVP" -> host/client toggle sync both ways -> start -> enemies 0 + pvp true on both, PvP damage host->client (100->60) and client->host (100->75), lethal hit -> death -> 4s redeploy -> hp 100, WITH BOTS room -> 6 enemies host-side + 6 mirrored client-side + remote nameplates (Alpha/Bravo, friendly), solo deploy -> 6 AI enemies -> LMB burst killed pinned grunt (kills=1, ammo drain), reload -> fresh menu with preserved callsign + cleared code, FPS counter visible in HUD ("20 FPS"), lint + tsc clean, no runtime errors.
+    62→
+    63→Stage Summary:
+    64→- Controls now standard: LEFT = fire, RIGHT = aim (ADS). All hints updated.
+    65→- Multiplayer: username required before create AND join; WITH BOTS / NO BOTS at server creation (no bots => PvP); lobby match-type toggle synced live; same-network in-memory rooms only — no database; reload => re-enter callsign + code to rejoin.
+    66→- New settings menu (menu + pause) with full graphics options (quality presets, shadows, render distance, FOV, FPS counter), audio, sensitivity, invert Y — all persisted and applied instantly.
+    67→- Name floats above every remote player (green friendly / red hostile).
+    68→- Artifacts modified: src/game/{engine,net,world,audio,entities}.ts, src/components/game/GameShell.tsx, mini-services/game-server/index.ts.
+    69→
+    70→---
+    71→Task ID: 4
+    72→Agent: main (Z.ai Code)
+    73→Task: ADS sight fix + full loadout/weapon system (8 primaries + pistol + knife, slots 1/2/3), death => 5s loadout window, bots fire at any distance with LOS, guaranteed-ish random ammo/health drops
+    74→
+    75→Work Log:
+    76→- Fixed the ADS black-block sight in src/game/weapon.ts: red-dot tube is now an OPEN-ENDED cylinder (see-through), glass tint dropped to 0.13 opacity with depthWrite off, emissive red dot kept (depthTest false); ADS pose derived from per-model sight height so the reticle lands exactly on screen center.
+    77→- Added HUD AdsReticle (red dot + ring + ticks, fades in from adsT 0.3) and full ScopeOverlay for scoped weapons (circular black mask, crosshair lines, mil dots, red chevron) in GameShell.tsx; viewmodel hides at adsT > 0.82 when scoped; world-camera ADS zoom now driven by spec.zoom (M24 = 58 => ~4.6x).
+    78→- Built the multi-weapon system (weapon.ts rewritten): WeaponSpec catalog (8 primaries: M4A1 34dmg auto, AK-47 48dmg, MP5 25dmg 920rpm, SCAR-H 74dmg semi PIERCE x2, M24 130dmg bolt scope, AA-12 8x13 pellets, VX-9 DRAGON 30dmg + burn 9/s x3s, GL-6 35dmg + 55 AoE splash r3.4) + M1911 sidearm + combat knife (160 dmg melee); per-slot ammo/reserve state, switchTo/cycleSlot with holster-raise animation, semi/bolt trigger latching, pellet cones, per-spec model builders (rifle variants w/ barrel/drum/scope options, pistol, knife), per-class gunshot sounds (rifle/shotgun/sniper/pistol) + meleeSwing/knifeHit/explosion sounds in audio.ts.
+    79→- Engine: loadout API (setPrimary/equipPrimary/equipLoadout, persisted sandstorm_loadout), Digit1/2/3 + mouse-wheel switching, traceShot rework (pellet loop, pierce follow-on rays with 30% falloff, PvP hits use spec damage), igniteEnemy + tickBurns (0.4s fire ticks, host-authoritative, burn/explosive fx travel inside p:hit reports for clients), explodeAt AoE, onMeleeSwing (2.5m 60-degree cone), spec-driven movement multiplier and FOV zoom, killsSinceDrop guarantee (force drop after 5 dry kills), totalGunAmmo pity fix.
+    80→- Bots now engage at ANY distance when they can see a target: KIND_STATS engageRange 27/24/50 -> 170/130/240 (bosses 140/190), staggered LOS-probe aggro (~0.4s per enemy, dist < 230) on top of proximity aggro, far-range accuracy falloff (0.6x >30m, 0.4x >80m) fixed a double-falloff bug.
+    81→- Drops raised (grunt 0.42/0.24, heavy 0.55/0.30, sniper 0.48/0.26 ammo/health) + hard guarantee: 5 kills without a drop spawns one (70% ammo / 30% health).
+    82→- Death flow: solo deaths now auto-redeploy after a 5-second window (soloRespawn = fresh run, variant unlocks kept); MP redeploy extended 4s -> 5s; death screens (solo + MP) gained the compact loadout quick-swap (applies on redeploy) and REDEPLOY NOW.
+    83→- GameShell: LOADOUT gun-rack screen (8 weapon cards with damage/rpm/mag/range bars, fire-mode + effect badges, descriptions), DEPLOY SOLO now routes through it, ARM UP & DEPLOY button, menu LOADOUT button, controls grid + HUD updated (weapon name/mode/caliber, slot chips 1/2/3, melee ammo display, swap hints).
+    84→- Browser-verified end-to-end: menu -> loadout (all 8 cards render) -> deploy; ADS shows see-through sight + red dot + HUD reticle (no more black block); fire works (LMB full-auto, ammo drains); slots 1/2/3 swap M4A1/M1911/KNIFE with correct chips + viewmodels; sniper scope overlay verified at adsT=1 (mask + crosshair + chevron, camFov 17); sniper headshot kill (score 150); VX-9 burn ticks enemy 36 -> 15 hp; GL-6 splash kill (+150) + 47 splash on neighbor; knife slash one-shot kill at 1.4m; death screen shows stats + CHANGE LOADOUT - 5s + compact picker; swapping to AA-12 during the window respawned the player with the AA-12; enemies alerted/firing at 57-76m via LOS; tsc + eslint clean, no console errors.
+    85→
+    86→Stage Summary:
+    87→- ADS no longer blocks the view: open sight tube + always-visible reticle (HUD) and a real sniper scope for the M24.
+    88→- Loadout system: 8 primaries + sidearm + knife on slots 1/2/3 with distinct damage, fire modes and effects (burn/explosive/pierce), selectable pre-deploy and swappable during the 5s post-death window.
+    89→- All bots fire at any range once they have line of sight; enemies drop ammo OR health more reliably (plus 5-kill guarantee).
+    90→- Artifacts modified: src/game/{weapon,engine,entities,audio,net}.ts, src/components/game/GameShell.tsx.
+    91→
+    92→---
+    93→Task ID: 5
+    94→Agent: main (Z.ai Code)
+    95→Task: Team deathmatch (1v1-10v10, RED vs BLUE, team choice + ready-gate start), realistic bullet flight delay, 1 HP/s regen, player-like cover/peek bots, remove unlimited-range bot fire, fix DEPLOY SOLO menu overlap
+    96→
+    97→Work Log:
+    98→- world.ts: precomputed ~430 coverPoints hugging every obstacle (2 per side for big boxes); findCoverPoint(near, threatEye|null, maxDist) scores spots by distance, blocks body-height LOS (0.7m ray = hide behind jersey barriers like a player) and bonuses full head-height blockage; doubles as purposeful patrol-spot source.
+    99→- weapon.ts: added muzzleVel to every spec (M4 880, AK 760, MP5 720, SCAR 840, M24 960, AA-12 400, VX-9 880, GL-6 130, M1911 380, knife 0).
+   100→- entities.ts: Team type ('red'|'blue'|'opfor') + bot id helpers; CombatTarget.team + ctx.schedule(delay,fn); ENGAGE RANGES RESTORED (grunt 46m, heavy 38m, sniper 95m; boss 46/68) and the 230m LOS-probe replaced with engageRange+25 detection — bots can no longer shoot from absurd range; bulletVel per kind (700/950); Enemy.coverState machine (open -> moving -> hold -> peek with side-probing LOS peek dir, per-kind holdMul, fire only when visible, repath after burst); purposeful wander (patrol between cover spots + idle scanning); fireShot delays damage by dist/bulletVel via ctx.schedule and includes velocity in NetShot; Boss same treatment; team shoulder patches (setTeamVisual); NetEnemySnap.tm; RemotePlayer team-aware nameplate (setTeam: enemies red 'v' prefix, teammates wear team color) + team in NetPlayerState; RemoteEnemy applies team from snapshot.
+   101→- Fixed PRE-EXISTING movement bug in Enemy.moveDir: `before` was cloned after applying the step so unobstructed moves always took the 90° slide branch — bots literally never walked toward their target (source of "bots just randomly walk"). Now compares post-resolve displacement vs intended step.
+   102→- engine.ts: scheduled-action list (bullet flight time; cleared on reset/leave); traceShot schedules damage/impacts at dist/muzzleVel (tracers fly at the same speed), client hit reports carry origin+velocity so the host honors flight time; onNetShots delays damage to the victim by dist/v; HP regen = exactly 1 HP/s after the 4.5s no-damage grace (was 24/s); team deathmatch layer: myTeam/teamSize/teamScores, RED base south (0,96) / BLUE base north (0,-96) with facing yaw, roster pre-create before resetRun (bot fill counts humans), spawnTeamBots fills each side to teamSize with mixed-kind bots, bots respawn 5s, friendly fire off (team filter in traceShot/melee/explodeAt/alerts), team scoring on bot kills (host) + PvP kills via p:died->mp:pkill->host bump->e:score broadcast, bosses/waves now solo-only, HUD team fields (teamMode/myTeam/teamRed/teamBlue), radar friendly-bot = ally dot, squad panel team colors.
+   103→- net.ts: LobbyPlayer {team, ready}, teamSize in payloads/ack, setTeam/setReady, onStartError, sendScore/e:score handler (fixed listener name mismatch mp:score->e:score), sendDied(killer, killerId), NetHitReport origin+velocity, NetPkDmgMsg.ki, NetShotMsg.v, extended sendHit signature.
+   104→- mini-services/game-server: rooms gain teamSize (1..10) + per-player team/ready; capacity = teamSize*2 ("MATCH FULL (XvX)"); joiner auto-assigned to the smaller side; mp:team/mp:ready events; mp:start REJECTED unless every player is ready (mp:startError with count); p:died relays team-colored feed + mp:pkill; e:score host relay. Restarted service on :3003.
+   105→- GameShell.tsx: menu action bar rebuilt (BEST SCORE row + 2x2 button grid) — no more DEPLOY SOLO overlap; MULTIPLAYER create card gains TEAM SIZE grid (1v1..10v10) + room capacity + bots fill copy; lobby = RED/BLUE team columns with ready badges, YOUR TEAM switcher, big READY UP toggle, host START enabled only when everyone is ready (server double-checks), "uneven teams can start" hint; HUD team score strip (RED n VS n BLUE + YOU: side) under the compass; operators panel names colored by team; menu description updated.
+   106→- Browser-verified end-to-end (2 agent-browser sessions via gateway :81): create 3v3 -> lobby columns/ready badges; host alone ready => START enabled; Bravo join (auto-BLUE) flips host button to "WAITING — 1 NOT READY"; Bravo ready => START enabled; both deploy to opposite bases facing center; 4 team bots (2v2 fill, was 5 before roster-order fix); bot fill order bug fixed (roster pre-created before resetRun); solo survival intact (6 enemies, boss timer armed, kill + headshot feed + score).
+   107→- Combat verification: M4 shot at 45m => hp 100 at t0, 66 after ~51ms flight (delay + exact damage); bot peek burst hit me 100->82 through its delayed shots; bot cycle moving->hold->peek->burst->hold observed live; team kill as RED => host scores {red:2,blue:0} AND Bravo mirrors {red:2,blue:0} via e:score; PvP lethal (victim-side applyDamage with killer id) => mp:pkill => host red++ => victim auto-redeploy at team base after 5s; 1 HP/s regen proven (40 -> 40.8 over 8 throttled game-seconds, grace respected); pointer-lock unavailable headless so firing was driven via engine API.
+   108→- lint + tsc clean; game-server restarted; no runtime errors in dev.log.
+   109→
+   110→Stage Summary:
+   111→- Multiplayer is now RED vs BLUE team deathmatch: 1v1..10v10 room sizes, free team choice, READY-gated start (everyone must ready; uneven teams fine), bots optionally fill both sides, team scoreboard in the HUD, team-colored nameplates/patches, team spawns and no friendly fire.
+   112→- Gunfights feel real: bullets take travel time (damage lands after distance/velocity for players, bots, bosses, GL splash and relayed client shots), bots no longer engage beyond realistic weapon range.
+   113→- Bots fight like players: patrol between cover, dive behind cover when exposed, hide, peek out to fire, duck back; a long-standing moveDir bug (bots sliding instead of walking) is fixed.
+   114→- Survivability paced: 1 HP/sec regen makes medkits and ammo drops matter.
+   115→- Fixed the main-menu overlap (BEST SCORE / buttons) with a stacked action bar.
+   116→- Artifacts: src/game/{world,weapon,entities,engine,net}.ts, src/components/game/GameShell.tsx, mini-services/game-server/index.ts.
+   117→
+   118→---
+   119→Task ID: 6
+   120→Agent: main (Z.ai Code)
+   121→Task: TAB team scoreboard, join-after-start room codes, match time limit with header score-vs-score (total kills), VICTORY/DEFEAT by score, horizontal (non-scrolling) main menu
+   122→
+   123→Work Log:
+   124→- Fixed a latent GameShell syntax bug (`}, e]);` in handleTeamSwitch deps) — now `[me?.team]`.
+   125→- entities.ts: Enemy.statKey (stable scoreboard identity across respawns), NetPlayerState.deaths, RemotePlayer.deaths.
+   126→- net.ts: ScoreRow + NetScoreMsg types {red, blue, t, end, winner, board}; NetClient.onLobby carries timeLimit; create() sends timeLimit; setTimeLimit (mp:time), sendEnd (mp:end), public onEnded callback fired with engine.onEnded on mp:ended.
+   127→- mini-services/game-server: rooms gain timeLimit (clamp 60-3600s, default 600) in create/join payloads; mp:time host-only pre-start; mp:end host-only → started=false + all ready flags reset + mp:ended + mp:players broadcast; late join (mp:join into started room) now also broadcasts a "{name} joined the match" feed. Capacity check unchanged (MATCH FULL at teamSize*2) — codes stay joinable after start unless full.
+   128→- engine.ts: GamePhase 'ended' + MatchResult + EngineEvents.onMatchEnd; match clock (timeLimit/timeLeft, host-authoritative, mirrored on clients via e:score every 2s + on every kill); finishMatch() crowns winner by total team kills and broadcasts end+board; endMatch() freezes (exit lock, phase 'ended'); returnToLobby() clears the battlefield but keeps the squad; resetRun resets scores/clock/botStats on restart (PLAY AGAIN); TAB keydown/keyup drives scoreboardOpen; botStats map + per-side name pools (VIPER/HAVOC/... vs GHOST/REAPER/...) tracked through kills AND deaths (incl. bot-vs-bot credit); buildBoard() merges me + remote players (kills/deaths from player states) + bots (alive lookup by statKey); sendNetState adds deaths; late join frees a bot slot on the host (freeBotSlot) so a human takes a bot's place; debugSetTime/debugForceEnd QA hooks; HUD gains matchTime, scoreboardOpen, board; loop renders-only during 'ended'.
+   129→- GameShell.tsx: main menu rebuilt as a WIDE HORIZONTAL two-column card (980px; left = branding/description/best-score/2x2 buttons, right = FIELD MANUAL controls + MATCH RULES) — fits 720px viewport with zero page scroll (card 506px tall, verified); header score strip upgraded to RED n | TIME LEFT m:ss | BLUE n (kills = team score, timer pulses red under 30s); hold-TAB Scoreboard overlay (Squad code, time, 1:0 scores, RED/BLUE columns sorted by kills, ★host, (YOU), [BOT], K.I.A. dimming); MATCH RESULT overlay (VICTORY/DEFEAT/MATCH DRAW + final score strip + full board + host PLAY AGAIN / BACK TO LOBBY + client waiting state / LEAVE MATCH); MP create card gains MATCH LENGTH 5/10/15 selector; lobby shows "N MIN MATCH" + host match-length buttons; join card copy documents join-after-start; MP/lobby/loadout/settings panels get max-h + overflow guards.
+   130→- Ops fix: the game-server mini service kept dying when spawned detached — restart strategy documented; it must run via `bun run dev` in mini-services/game-server (currently alive, port 3003, gateway XTransformPort verified).
+   131→- Browser-verified end-to-end (2 agent-browser sessions via gateway :81): horizontal menu fits 1280x720 with no scrolling; create 2v2/5 MIN → lobby (code P63W6, 5 MIN MATCH, host controls, ready gate); start → header RED 0|05:00|0 BLUE; pinned-bot kill → RED 1 + kill feed + bot K.I.A.; hold-TAB board (Alpha 1K/0D, VIPER BOT, GHOST K.I.A. 0/1, 04:47, 1:0); Bravo late-joined mid-match by code → deployed straight in (client mode, synced scores 1-0, timer 277s, Alpha mirror, enemy snapshots); debugSetTime(2) → time-limit whistle → VICTORY (RED TAKES THE SECTOR, final 1:0, full board) on BOTH sessions (Bravo via e:score end broadcast); PLAY AGAIN → both sides playing again at 0-0/300s; BACK TO LOBBY → both in lobby with ready flags reset by the server; solo deploy regression clean (no header/timer, 6 hostiles, HUD intact); lint + tsc clean, no runtime errors.
+   132→
+   133→Stage Summary:
+   134→- TAB now shows a COD-style team scoreboard (kills/deaths per operator + bot, K.I.A. markers, team totals).
+   135→- Room codes are joinable before AND during a match (capacity-gated); late joiners drop straight into the fight and the host swaps a bot out for them.
+   136→- Team matches have a host-set time limit (5/10/15 min) shown in the header next to RED-vs-BLUE total-kill scores; at 0:00 the higher score wins (VICTORY/DEFEAT/DRAW screen with final scoreboard), then PLAY AGAIN or BACK TO LOBBY for everyone.
+   137→- Main menu is a wide horizontal card that fits the viewport without scrolling.
+   138→- Artifacts: src/game/{engine,net,entities}.ts, src/components/game/GameShell.tsx, mini-services/game-server/index.ts.
+   139→
+   140→---
+   141→Task ID: 7
+   142→Agent: main (Z.ai Code)
+   143→Task: (a) Remove the floating Next.js dev icon; (b) guarantee deployed app files are read-only; (c) block accidental Ctrl+W tab-close during play while keeping Ctrl/W game functions — fullscreen + keyboard lock, ESC = minimize/pause
+   144→
+   145→Work Log:
+   146→- next.config.ts: added `devIndicators: false` (removes the floating Next.js DevTools icon) and `productionBrowserSourceMaps: false` (deploy hardening — no source maps shipped; with existing `output: "standalone"` the deployed server serves minified, cache-immutable chunks and never writes to disk at runtime; verified API route + mini-services/game-server have zero fs writes; all persistence is per-browser localStorage).
+   147→- src/game/engine.ts: added immersive mode (fullscreen + Keyboard Lock API):
+   148→  - `enterImmersive()` — requests fullscreen on the game container, then `navigator.keyboard.lock()` (Chromium) which captures browser-reserved shortcuts (Ctrl+W / Ctrl+T / Ctrl+N) while STILL delivering keydown/keyup to the game, so W-move and Ctrl inputs keep working.
+   149→  - Hooked into `requestLock()` — the single funnel every deploy path already uses (startGame, restart, resume, startMultiplayer, CLICK TO ENGAGE overlay), so solo + multiplayer + redeploy all arm immersive mode from a user gesture.
+   150→  - ESC handling in onKeyDown: while playing → pause + `dropImmersive()` (exit fullscreen + keyboard unlock + pointer unlock) = the requested "minimize" escape hatch; on dead/paused/ended screens ESC just drops fullscreen. Browser safety net (hold-ESC force exit) covered by a new `fullscreenchange` listener that pauses the match if fullscreen is lost mid-play.
+   151→  - `leaveToMenu()` and `dispose()` now call `dropImmersive()` — never leave a player stuck in locked fullscreen.
+   152→- GameShell.tsx: menu footer hint updated to "DEPLOY GOES FULLSCREEN — CTRL+W IS LOCKED OUT · ESC = MINIMIZE / PAUSE · M MUTES".
+   153→- Verified with agent-browser: DEPLOY SOLO → loadout → ARM UP → `document.fullscreenElement` = ON, world renders fullscreen; ESC → fullscreen exited + PAUSED menu; RESUME → fullscreen re-engaged, phase=playing; lint clean; no console/page errors; dev server healthy.
+   154→
+   155→Stage Summary:
+   156→- Floating Next.js icon gone; deployed (standalone production) build is immutable/read-only with no runtime file writes.
+   157→- In combat, accidental Ctrl+W can no longer close the tab (keyboard lock in fullscreen), game controls unaffected, and ESC is the only way out (pause + windowed). Fullscreen auto re-engages on RESUME/redeploy.
+   158→
+   159→---
+   160→Task ID: 8
+   161→Agent: main (Z.ai Code)
+   162→Task: Fix "no display at all in fullscreen" + add hit & kill indicators (user: hitmarker invisible in fullscreen, no death feedback)
+   163→
+   164→Work Log:
+   165→- ROOT CAUSE (fullscreen blank): engine fullscreened the CANVAS CONTAINER element, so only the 3D canvas rendered on screen — every HUD/menu overlay (sibling of that container) vanished. Fixed in engine.ts enterImmersive(): now requests fullscreen on document.documentElement (whole page), HUD/menus stay visible; keyboard lock unaffected.
+   166→- New engine event onKillConfirm({name, points, head, boss}) fired from all kill paths: onEnemyKilled (solo/co-op bot kills), onBossKilled (local boss), onNetDie boss + bot branches (client-side MP kills), onNetPkill (PvP kills — also credits killer +100 personal score/kills; game-server now sends victim name vn in mp:pkill).
+   167→- GameShell: Hitmarker upgraded — 20-26px arms, 2.5-3px thick, glow, color-coded (white=body hit, amber=headshot, red=kill), kill adds expanding red ring (hm-ring). New KillConfirm banner — CoD-style center confirmation below crosshair: "+150 ELIMINATED OPFOR GRUNT" (+HEADSHOT BONUS line, red/gold HIGH-VALUE TARGET ELIMINATED for bosses), 1.8s pop-and-fade animation. Wired onKillConfirm → state (1.8s auto-clear); hitmarker window extended 240→430ms.
+   168→- FIXED off-center animation bug: Tailwind v4 -translate-x-1/2 uses the CSS `translate` property, which COMPOSES with keyframe `transform` — hm-pop / kc-pop / msg-in keyframes double-shifted animated elements left. Keyframes now animate scale/translateY only (centering stays in Tailwind classes); hm-ring keeps its own translate(-50%,-50%) (no Tailwind translate on that div).
+   169→- Verified E2E with agent-browser: deploy → fullscreenElement === documentElement (page-level), full HUD visible in fullscreen (compass/score/minimap/health/ammo/crosshair); live-fire test: teleported grunt 4m ahead, held LMB burst → real headshot kill: kills=1 score=150, kill feed "[HS] OpFor Grunt eliminated — HEADSHOT", enemy death animation, hostiles 6→5; DOM checks: KillConfirm banner offByX=0 (perfectly centered), hitmarker offBy(0,0) with kill-ring rendered; lint clean, no page errors.
+   170→
+   171→Stage Summary:
+   172→- Fullscreen now shows the ENTIRE display (HUD + menus) — root cause was element-scoped fullscreen, fixed via documentElement.
+   173→- Every hit and kill now has unmissable feedback: color-coded hitmarker (white/amber/red + kill ring), center kill-confirm banner with points + victim name + headshot/boss variants, kill feed, and score updates — in solo, co-op bots, bosses, and PvP.
+   174→
+   175→---
+   176→Task ID: 9
+   177→Agent: main (Z.ai Code)
+   178→Task: Mobile version — full touch controls (buttons + stick + look) and mobile display adaptations
+   179→
+   180→Work Log:
+   181→- engine.ts: added a complete touch control surface — enableTouchMode() (coarse-pointer: skips pointer lock, hud.locked reports ready so the CLICK-TO-ENGAGE overlay never blocks touch), setMoveAxis(x,z) analog stick merged into updatePlayer (deadzone 0.14, speed scales with stick magnitude), addLook(dx,dy) drag-camera (1.45x gain, ADS-scaled), setFireHeld/setAdsHeld (drives existing combat flags), setSprint/setCrouch (synthetic ShiftLeft/KeyC), queueJump() with jump buffering, queueReload(), selectSlot(i), setScoreboard(v), pauseGame(); onMouseDown no-ops in touchMode (no accidental fire/recapture).
+   182→- GameShell.tsx: new TouchBtn (pointer-capture hold button, fire=red/ads=amber/active tones), TouchStick (128px analog joystick, floating knob, bottom-left), TouchLook (right-58% drag surface), TouchControls pad — CoD Mobile layout: big FIRE + ADS + JUMP + CROUCH(toggle) + R + weapon slots 1/2/3 (highlights active slot) + second FIRE on the left edge + SPRINT hold + top-right PAUSE + hold-TAB scoreboard buttons. Multi-touch via per-element pointer capture (move + look + fire simultaneously).
+   183→- Mobile detection: pointer:coarse or mobile UA → setIsTouchDevice, engine.enableTouchMode(), first-run default settings quality=low/renderDistance<=150 for phone GPUs; portrait listener → full-screen ROTATE YOUR DEVICE overlay during play.
+   184→- HUD re-layout for small landscape screens (conditional on touch): compass ×0.78, score panel ×0.85, kill feed narrowed + shifted under the pause buttons, minimap+health moved up-left under score panel ×0.76, ammo block moved bottom-center — all corners stay clear of the control pad. Menu badge/hints switch to TOUCH CONTROLS READY text on mobile.
+   185→- layout.tsx: added Next.js Viewport export — device-width, no user scaling (pinch-zoom breaks aiming), viewportFit=cover for notched phones.
+   186→- Browser-verified with iPhone 14 emulation: portrait shows rotate overlay; landscape (844×390) shows full pad; drag-look rotated camera (Δyaw 0.457 rad per 150px); FIRE hold drained 7 rounds and released cleanly; joystick analog axis 0.63 moved player 2.14m and reset on release; weapon slot tap switched M1911→M4A1 (0.42s switch anim); pause button → paused; fresh DESKTOP session: touchMode=false, 0 fire buttons, pointer lock + classic HUD unchanged. Lint clean, no page errors.
+   187→
+   188→Stage Summary:
+   189→- Game is now fully playable on phones/tablets in landscape: analog stick, drag-look, and every action as an on-screen button; menus/HUD scale for small screens; desktop experience untouched.
+   190→- Same feature parity on mobile: solo survival, multiplayer rooms, scoreboard, pause, weapon slots, knife, reload, sprint, crouch, jump.
+   191→
