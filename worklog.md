@@ -238,3 +238,18 @@ Work Log:
 
 Stage Summary:
 - Real Windows desktop app produced: portable OperationSandstorm-win32-x64 (244MB unpacked / 173MB zip) with custom icon + metadata, zero-install (delete folder = uninstall), solo 100% offline, bundled MP relay, saved progress via Electron storage. Downloadable from the game's own main menu; rebuildable anytime via `bash desktop/build-desktop.sh`.
+
+---
+Task ID: 13
+Agent: main (Z.ai Code)
+Task: Developer credit in Settings + QUIT-to-menu button with confirmation + updated .exe
+
+Work Log:
+- GameShell settings panel: new DEVELOPER section (amber-bordered credit box "DEVELOPED BY / ROBERTH NAMOC") placed after GRAPHICS, before RESET/BACK; shows in both menu-settings and in-pause settings.
+- Pause screen: new full-width red "QUIT TO MENU" button (solo mode only — MP already has LEAVE SQUAD); opens a z-50 confirmation dialog "ABANDON OPERATION? Your run ends now — score and progress for this match are lost." with [NO — KEEP FIGHTING] (dismiss, stays paused) / [YES — QUIT] (handleQuitToMenu: quitAsk off, net disconnect, engine.leaveToMenu(), screen='menu'). Backdrop click also cancels; role=dialog + aria-modal for a11y.
+- Rebuilt the desktop package via desktop/build-desktop.sh (electron 44.0.0, icon+metadata re-injected, zip 173MB → public/downloads, Last-Modified fresh).
+- E2E verified on the WEB dev server: NO keeps game paused + modal closes; YES → phase 'menu' with DEPLOY SOLO visible; credit visible in scrolled settings (screenshot settings-credit.png, quit-confirm.png).
+- E2E verified on the PACKAGED build (exact exe server code): hadQuit=true, hasCredit=true, YES-QUIT → phase menu. DEBUGGED: first packaged smoke test failed unstyled/no-JS — a ZOMBIE server from Task 12 still held port 32123 (Next renames its process to "next-server (v…)" so `pkill -f "node server.js"` missed it; new instance died EADDRINUSE and the stale process served deleted build files). Fix: kill by port owner PID (ss -tlnp), ports freed, re-test green. Note for future test cleanup: always free test ports via ss/fuser, never pkill by script name.
+
+Stage Summary:
+- Settings now credits the developer (Roberth Namoc); pause menu gained a safe QUIT TO MENU with yes/no confirmation; the downloadable Windows .exe was rebuilt with both features and re-verified end-to-end inside the packaged build.

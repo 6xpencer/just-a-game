@@ -1049,6 +1049,9 @@ export default function GameShell() {
   const [settings, setSettings] = useState<GameSettings>(DEFAULT_SETTINGS);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  // pause → quit-to-menu confirmation
+  const [quitAsk, setQuitAsk] = useState(false);
+
   // control-layout editor (CoD Mobile style drag & drop)
   const [layoutEdit, setLayoutEdit] = useState(false);
   const [draftLayout, setDraftLayout] = useState<Record<string, PadPos>>({});
@@ -1303,6 +1306,17 @@ export default function GameShell() {
   }, [loadoutId]);
 
   const handleResume = useCallback(() => gameRef.current?.resume(), []);
+
+  /** Pause → "QUIT TO MENU" confirmed — end the run, back to the main menu. */
+  const handleQuitToMenu = useCallback(() => {
+    setQuitAsk(false);
+    setDeathStats(null);
+    netRef.current?.disconnect();
+    netRef.current = null;
+    gameRef.current?.leaveToMenu();
+    setScreen('menu');
+  }, []);
+
   const handleRestart = useCallback(() => {
     setDeathStats(null);
     gameRef.current?.setPrimary(loadoutId);
@@ -2437,6 +2451,52 @@ export default function GameShell() {
                   {muted ? 'UNMUTE' : 'MUTE'}
                 </Button>
               </div>
+              {!hud?.mpMode && (
+                <Button
+                  variant="outline"
+                  onClick={() => setQuitAsk(true)}
+                  className="h-11 min-h-[44px] w-full cursor-pointer border-red-400/40 bg-transparent font-bold tracking-[0.25em] text-red-300 hover:bg-red-500/10"
+                >
+                  QUIT TO MENU
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================= QUIT CONFIRMATION ======================= */}
+      {phase === 'paused' && quitAsk && (
+        <div
+          className="absolute inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm"
+          onClick={() => setQuitAsk(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm quit to menu"
+            className="w-[420px] max-w-[92vw] rounded-lg border border-red-500/30 bg-black/85 p-7 text-center text-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-[11px] tracking-[0.5em] text-red-400/90">CONFIRM</div>
+            <h3 className="mt-2 text-2xl font-black tracking-[0.12em]">ABANDON OPERATION?</h3>
+            <p className="mt-2 text-[13px] leading-relaxed text-white/60">
+              Your run ends now — score and progress for this match are lost.
+            </p>
+            <div className="mt-6 flex gap-3">
+              <Button
+                variant="outline"
+                onClick={() => setQuitAsk(false)}
+                className="h-11 min-h-[44px] flex-1 cursor-pointer border-white/20 bg-transparent font-bold tracking-widest text-white hover:bg-white/10"
+              >
+                NO — KEEP FIGHTING
+              </Button>
+              <Button
+                onClick={handleQuitToMenu}
+                className="h-11 min-h-[44px] flex-1 cursor-pointer bg-red-500 font-bold tracking-widest text-white hover:bg-red-400"
+              >
+                YES — QUIT
+              </Button>
             </div>
           </div>
         </div>
@@ -2826,6 +2886,15 @@ export default function GameShell() {
               />
               SHOW FPS COUNTER
             </label>
+
+            {/* DEVELOPER credit */}
+            <div className="mt-6 text-[10px] tracking-[0.3em] text-white/40">DEVELOPER</div>
+            <div className="mt-2 rounded-md border border-amber-400/25 bg-amber-400/[0.06] px-4 py-3 text-center">
+              <div className="text-[10px] tracking-[0.35em] text-white/45">DEVELOPED BY</div>
+              <div className="mt-1 text-[15px] font-black tracking-[0.22em] text-amber-200">
+                ROBERTH NAMOC
+              </div>
+            </div>
 
             <div className="mt-6 flex gap-3">
               <Button
