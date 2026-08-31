@@ -2,16 +2,33 @@
  * Procedural sound engine — every sound is synthesized with WebAudio,
  * no external audio assets required.
  * Military FPS style: layered noise bursts for gunfire, tonal blips for UI.
+ *
+ * Background ambience comes in two DISTINCT beds, crossfaded by game state:
+ *   menu — eerie thriller drone (beating sub-bass, dissonant shimmer, moaning
+ *          wind, random ghostly wails / metal creaks / heart-thumps / tolls)
+ *   game — battlefield bed (desert wind, gusts, distant booms + far gunfire)
  */
+
+/** Which background bed is active (crossfaded by game state). */
+export type AmbienceMode = 'off' | 'menu' | 'game';
 
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
-  private windSource: AudioBufferSourceNode | null = null;
-  private windGain: GainNode | null = null;
   private muted = false;
   private volume = 0.55;
+
+  // ambience system — two distinct background beds
+  private ambBus: GainNode | null = null;
+  private menuGain: GainNode | null = null;
+  private gameGain: GainNode | null = null;
+  private revSend: GainNode | null = null;
+  private ambMode: AmbienceMode = 'off';
+  private ambVol = 0.85;
+  private ambTimer: number | null = null;
+  private nextMenuEv = 0;
+  private nextGameEv = 0;
 
   /** Must be called from a user gesture (click). */
   init() {
@@ -34,7 +51,8 @@ export class SoundEngine {
     for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
     this.noiseBuffer = buf;
 
-    this.startAmbientWind();
+    this.buildAmbience();
+    this.applyAmbience(true);
   }
 
   setMuted(m: boolean) {
@@ -52,6 +70,28 @@ export class SoundEngine {
     return this.volume;
   }
 
+  /** Switch the background bed — 'menu' eerie drone | 'game' battlefield | 'off'. */
+  setAmbience(mode: AmbienceMode) {
+    this.ambMode = mode;
+    this.applyAmbience(false);
+  }
+
+  /** Ambience bed volume 0..1 (settings slider). */
+  setAmbVolume(v: number) {
+    this.ambVol = Math.max(0, Math.min(1, v));
+    if (this.ambBus) this.ambBus.gain.setTargetAtTime(this.ambVol, this.now(), 0.2);
+  }
+
+  /** Debug/verify snapshot of the ambience state. */
+  ambSnapshot() {
+    return {
+      mode: this.ambMode,
+      state: this.ctx ? this.ctx.state : 'no-ctx',
+      menu: this.menuGain ? Number(this.menuGain.gain.value.toFixed(3)) : 0,
+      game: this.gameGain ? Number(this.gameGain.gain.value.toFixed(3)) : 0,
+    };
+  }
+
   private applyGain() {
     if (this.master) this.master.gain.value = this.muted ? 0 : this.volume;
   }
@@ -65,10 +105,17 @@ export class SoundEngine {
   }
 
   dispose() {
-    this.stopAmbientWind();
+    if (this.ambTimer !== null) {
+      window.clearInterval(this.ambTimer);
+      this.ambTimer = null;
+    }
     if (this.ctx) void this.ctx.close();
     this.ctx = null;
     this.master = null;
+    this.ambBus = null;
+    this.menuGain = null;
+    this.gameGain = null;
+    this.revSend = null;
   }
 
   // ------------------------------------------------------------------ utils
@@ -87,6 +134,7 @@ export class SoundEngine {
     q?: number;
     freqEnd?: number;
     playbackRate?: number;
+    to?: AudioNode;
   }) {
     if (!this.ctx || !this.master || !this.noiseBuffer) return;
     const t = this.now() + (opts.t ?? 0);
@@ -106,7 +154,7 @@ export class SoundEngine {
     g.gain.setValueAtTime(0.0001, t);
     g.gain.linearRampToValueAtTime(opts.gain, t + atk);
     g.gain.exponentialRampToValueAtTime(0.0001, t + opts.dur);
-    src.connect(f).connect(g).connect(this.master);
+    src.connect(f).connect(g).connect(opts.to ?? this.master);
     src.start(t);
     src.stop(t + opts.dur + 0.05);
   }
@@ -118,6 +166,7 @@ export class SoundEngine {
     freq: number;
     freqEnd?: number;
     type?: OscillatorType;
+    to?: AudioNode;
   }) {
     if (!this.ctx || !this.master) return;
     const t = this.now() + (opts.t ?? 0);
@@ -131,7 +180,7 @@ export class SoundEngine {
     g.gain.setValueAtTime(0.0001, t);
     g.gain.linearRampToValueAtTime(opts.gain, t + 0.005);
     g.gain.exponentialRampToValueAtTime(0.0001, t + opts.dur);
-    osc.connect(g).connect(this.master);
+    osc.connect(g).connect(opts.to ?? this.master);
     osc.start(t);
     osc.stop(t + opts.dur + 0.05);
   }
@@ -315,42 +364,362 @@ export class SoundEngine {
     this.noise({ t: 0.05, dur: 0.4, gain: 0.12, freq: 1000, freqEnd: 2600, attack: 0.1 });
   }
 
-  // ---------------------------------------------------------------- ambient
+  // ---------------------------------------------------------------- ambience
+  //
+  // Two distinct background beds, crossfaded by game state:
+  //   menu — eerie thriller drone: beating sub-bass, dissonant shimmer,
+  //          hollow moaning wind, random wails / creaks / thumps / tolls
+  //   game — battlefield bed: desert wind, gusts, distant booms + far gunfire
+  //
 
-  private startAmbientWind() {
-    if (!this.ctx || !this.master || !this.noiseBuffer || this.windSource) return;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-    src.loop = true;
-    src.playbackRate.value = 0.35;
-    const lp = this.ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.value = 420;
-    const g = this.ctx.createGain();
-    g.gain.value = 0.05;
-    // slow LFO on wind volume
-    const lfo = this.ctx.createOscillator();
-    lfo.frequency.value = 0.13;
-    const lfoGain = this.ctx.createGain();
-    lfoGain.gain.value = 0.022;
-    lfo.connect(lfoGain).connect(g.gain);
-    src.connect(lp).connect(g).connect(this.master);
-    src.start();
-    lfo.start();
-    this.windSource = src;
-    this.windGain = g;
+  private buildAmbience() {
+    if (!this.ctx || !this.master || !this.noiseBuffer || this.ambBus) return;
+    const ctx = this.ctx;
+
+    // ambience bus (user "ambience volume") + a dark reverb for spooky events
+    this.ambBus = ctx.createGain();
+    this.ambBus.gain.value = this.ambVol;
+    this.ambBus.connect(this.master);
+    const conv = ctx.createConvolver();
+    conv.buffer = this.makeImpulse(2.6, 2.2);
+    conv.connect(this.ambBus);
+    this.revSend = ctx.createGain();
+    this.revSend.gain.value = 1;
+    this.revSend.connect(conv);
+
+    // bed master fades (crossfade targets are set by applyAmbience)
+    this.menuGain = ctx.createGain();
+    this.menuGain.gain.value = 0;
+    this.menuGain.connect(this.ambBus);
+    this.gameGain = ctx.createGain();
+    this.gameGain.gain.value = 0;
+    this.gameGain.connect(this.ambBus);
+
+    // ---------------- MENU BED — eerie thriller drone ----------------
+    const mg = this.menuGain;
+    // beating sub-bass (two slightly detuned sines = slow dread pulse)
+    this.droneOsc('sine', 48, 0.15, mg);
+    this.droneOsc('sine', 48.7, 0.12, mg);
+    // dark mid drone, slowly breathing
+    const mid = this.droneOsc('triangle', 96, 0.05, mg, 300);
+    if (mid) {
+      const midLfo = ctx.createOscillator();
+      midLfo.frequency.value = 0.05;
+      const midLfoG = ctx.createGain();
+      midLfoG.gain.value = 0.022;
+      midLfo.connect(midLfoG).connect(mid.gain);
+      midLfo.start();
+    }
+    // dissonant shimmer — a minor second rubbing in the highs
+    const shimLP = ctx.createBiquadFilter();
+    shimLP.type = 'lowpass';
+    shimLP.frequency.value = 900;
+    shimLP.connect(mg);
+    this.droneOsc('sine', 196, 0.012, shimLP);
+    this.droneOsc('sine', 207.5, 0.011, shimLP);
+    // hollow moaning wind — bandpassed noise, drifting
+    const moan = ctx.createBufferSource();
+    moan.buffer = this.noiseBuffer;
+    moan.loop = true;
+    moan.playbackRate.value = 0.5;
+    const moanBP = ctx.createBiquadFilter();
+    moanBP.type = 'bandpass';
+    moanBP.frequency.value = 520;
+    moanBP.Q.value = 2.4;
+    const moanG = ctx.createGain();
+    moanG.gain.value = 0.03;
+    const moanLfo = ctx.createOscillator();
+    moanLfo.frequency.value = 0.07;
+    const moanLfoG = ctx.createGain();
+    moanLfoG.gain.value = 0.017;
+    moanLfo.connect(moanLfoG).connect(moanG.gain);
+    const moanFzLfo = ctx.createOscillator();
+    moanFzLfo.frequency.value = 0.045;
+    const moanFzG = ctx.createGain();
+    moanFzG.gain.value = 210;
+    moanFzLfo.connect(moanFzG).connect(moanBP.frequency);
+    moan.connect(moanBP).connect(moanG).connect(mg);
+    moan.start();
+    moanLfo.start();
+    moanFzLfo.start();
+
+    // ---------------- GAME BED — battlefield ambience ----------------
+    const gg = this.gameGain;
+    // low desert wind (the old ambient wind, now game-only)
+    const wind = ctx.createBufferSource();
+    wind.buffer = this.noiseBuffer;
+    wind.loop = true;
+    wind.playbackRate.value = 0.35;
+    const windLP = ctx.createBiquadFilter();
+    windLP.type = 'lowpass';
+    windLP.frequency.value = 420;
+    const windG = ctx.createGain();
+    windG.gain.value = 0.05;
+    const windLfo = ctx.createOscillator();
+    windLfo.frequency.value = 0.13;
+    const windLfoG = ctx.createGain();
+    windLfoG.gain.value = 0.022;
+    windLfo.connect(windLfoG).connect(windG.gain);
+    wind.connect(windLP).connect(windG).connect(gg);
+    wind.start();
+    windLfo.start();
+    // higher gust layer
+    const gust = ctx.createBufferSource();
+    gust.buffer = this.noiseBuffer;
+    gust.loop = true;
+    gust.playbackRate.value = 0.8;
+    const gustBP = ctx.createBiquadFilter();
+    gustBP.type = 'bandpass';
+    gustBP.frequency.value = 950;
+    gustBP.Q.value = 0.9;
+    const gustG = ctx.createGain();
+    gustG.gain.value = 0.016;
+    const gustLfo = ctx.createOscillator();
+    gustLfo.frequency.value = 0.09;
+    const gustLfoG = ctx.createGain();
+    gustLfoG.gain.value = 0.011;
+    gustLfo.connect(gustLfoG).connect(gustG.gain);
+    gust.connect(gustBP).connect(gustG).connect(gg);
+    gust.start();
+    gustLfo.start();
+
+    // one shared event scheduler for both beds
+    this.nextMenuEv = ctx.currentTime + 1.2;
+    this.nextGameEv = ctx.currentTime + 0.8;
+    this.ambTimer = window.setInterval(() => this.ambTick(), 900);
   }
 
-  private stopAmbientWind() {
-    if (this.windSource) {
-      try {
-        this.windSource.stop();
-      } catch {
-        /* already stopped */
-      }
-      this.windSource = null;
+  /** Droning helper — returns the gain node so callers can attach LFOs. */
+  private droneOsc(
+    type: OscillatorType,
+    freq: number,
+    gain: number,
+    dest: AudioNode,
+    lp?: number
+  ): GainNode | null {
+    if (!this.ctx) return null;
+    const osc = this.ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.value = freq;
+    const g = this.ctx.createGain();
+    g.gain.value = gain;
+    if (lp) {
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'lowpass';
+      f.frequency.value = lp;
+      osc.connect(g).connect(f).connect(dest);
+    } else {
+      osc.connect(g).connect(dest);
     }
-    this.windGain = null;
+    osc.start();
+    return g;
+  }
+
+  /** Procedural impulse response — exponentially decaying noise (dark hall). */
+  private makeImpulse(seconds: number, decay: number): AudioBuffer | null {
+    if (!this.ctx) return null;
+    const len = Math.floor(this.ctx.sampleRate * seconds);
+    const buf = this.ctx.createBuffer(2, len, this.ctx.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const d = buf.getChannelData(c);
+      for (let i = 0; i < len; i++) {
+        d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+      }
+    }
+    return buf;
+  }
+
+  private applyAmbience(immediate: boolean) {
+    if (!this.ctx) return;
+    const t = this.now();
+    const set = (g: GainNode | null, target: number) => {
+      if (!g) return;
+      if (immediate) g.gain.setValueAtTime(target, t);
+      else g.gain.setTargetAtTime(target, t, 1.1);
+    };
+    set(this.menuGain, this.ambMode === 'menu' ? 1 : 0);
+    set(this.gameGain, this.ambMode === 'game' ? 1 : 0);
+  }
+
+  /** Background-bed event scheduler (eerie menu events / distant war). */
+  private ambTick() {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    if (
+      this.ambMode === 'menu' &&
+      this.menuGain &&
+      this.menuGain.gain.value > 0.08 &&
+      t >= this.nextMenuEv
+    ) {
+      this.eerieEvent();
+      this.nextMenuEv = t + 4.5 + Math.random() * 8;
+    }
+    if (
+      this.ambMode === 'game' &&
+      this.gameGain &&
+      this.gameGain.gain.value > 0.08 &&
+      t >= this.nextGameEv
+    ) {
+      this.warEvent();
+      this.nextGameEv = t + 2.8 + Math.random() * 6;
+    }
+  }
+
+  // ------------------------------------------- menu bed: eerie thriller events
+
+  /** Ghostly descending wail with vibrato, drenched in reverb. */
+  private eerieWail() {
+    if (!this.ctx || !this.menuGain || !this.revSend) return;
+    const t = this.now();
+    const dur = 2.2 + Math.random() * 1.4;
+    const f0 = 640 + Math.random() * 360;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(f0, t);
+    osc.frequency.exponentialRampToValueAtTime(f0 * (0.5 + Math.random() * 0.15), t + dur);
+    const vib = this.ctx.createOscillator();
+    vib.frequency.value = 4.5 + Math.random() * 1.5;
+    const vibG = this.ctx.createGain();
+    vibG.gain.value = 8 + Math.random() * 7;
+    vib.connect(vibG).connect(osc.frequency);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.022 + Math.random() * 0.014, t + dur * 0.4);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    const send = this.ctx.createGain();
+    send.gain.value = 0.9;
+    osc.connect(g);
+    g.connect(this.menuGain);
+    g.connect(send).connect(this.revSend);
+    osc.start(t);
+    vib.start(t);
+    osc.stop(t + dur + 0.1);
+    vib.stop(t + dur + 0.1);
+  }
+
+  /** Rusty metal creak — a few descending bandpass blips. */
+  private eerieCreak() {
+    if (!this.menuGain) return;
+    const n = 2 + Math.floor(Math.random() * 3);
+    let f = 300 + Math.random() * 500;
+    for (let i = 0; i < n; i++) {
+      this.noise({
+        t: i * (0.09 + Math.random() * 0.07),
+        dur: 0.05 + Math.random() * 0.04,
+        gain: 0.045,
+        freq: f,
+        filter: 'bandpass',
+        q: 5,
+        attack: 0.01,
+        to: this.menuGain,
+      });
+      f *= 0.82;
+    }
+  }
+
+  /** Dread heartbeat — two muffled sub thumps. */
+  private eerieThump() {
+    if (!this.menuGain) return;
+    this.tone({ dur: 0.32, gain: 0.17, freq: 54, freqEnd: 30, type: 'sine', to: this.menuGain });
+    this.tone({ t: 0.34, dur: 0.26, gain: 0.11, freq: 50, freqEnd: 28, type: 'sine', to: this.menuGain });
+  }
+
+  /** Cold whisper — breathy filtered noise. */
+  private eerieWhisper() {
+    if (!this.menuGain) return;
+    this.noise({
+      dur: 0.5 + Math.random() * 0.5,
+      gain: 0.013,
+      freq: 3200,
+      freqEnd: 1400,
+      filter: 'bandpass',
+      q: 1.1,
+      attack: 0.12,
+      to: this.menuGain,
+    });
+  }
+
+  /** Ominous dissonant toll, deep in reverb. */
+  private eerieToll() {
+    if (!this.ctx || !this.menuGain || !this.revSend) return;
+    const t = this.now();
+    const parts: Array<[number, number]> = [
+      [109, 0.05],
+      [164.8, 0.028],
+    ];
+    for (const [f, gv] of parts) {
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = f;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(gv, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 2.4);
+      const send = this.ctx.createGain();
+      send.gain.value = 0.8;
+      osc.connect(g);
+      g.connect(this.menuGain);
+      g.connect(send).connect(this.revSend);
+      osc.start(t);
+      osc.stop(t + 2.5);
+    }
+  }
+
+  private eerieEvent() {
+    const pick = Math.random();
+    if (pick < 0.26) this.eerieWail();
+    else if (pick < 0.5) this.eerieCreak();
+    else if (pick < 0.72) this.eerieThump();
+    else if (pick < 0.88) this.eerieWhisper();
+    else this.eerieToll();
+  }
+
+  // ------------------------------------------- game bed: distant war events
+
+  /** Far-off explosion rumble. */
+  private warBoom() {
+    if (!this.gameGain) return;
+    const att = 0.4 + Math.random() * 0.5;
+    this.noise({
+      dur: 1.2 + Math.random() * 0.7,
+      gain: 0.085 * att,
+      freq: 170,
+      freqEnd: 55,
+      attack: 0.09,
+      to: this.gameGain,
+    });
+    this.tone({ dur: 1.3, gain: 0.07 * att, freq: 58, freqEnd: 26, type: 'sine', to: this.gameGain });
+  }
+
+  /** Distant firefight — a crackle burst of far gunfire. */
+  private warGunfire() {
+    if (!this.gameGain) return;
+    const shots = 4 + Math.floor(Math.random() * 5);
+    for (let i = 0; i < shots; i++) {
+      this.noise({
+        t: i * (0.07 + Math.random() * 0.07),
+        dur: 0.035,
+        gain: 0.02 + Math.random() * 0.02,
+        freq: 1500 + Math.random() * 900,
+        filter: 'bandpass',
+        q: 1.6,
+        to: this.gameGain,
+      });
+    }
+    this.noise({ t: shots * 0.09, dur: 0.5, gain: 0.02, freq: 520, freqEnd: 140, to: this.gameGain });
+  }
+
+  /** Long low rumble swell. */
+  private warRumble() {
+    if (!this.gameGain) return;
+    this.noise({ dur: 2.6, gain: 0.032, freq: 95, attack: 1.0, to: this.gameGain });
+  }
+
+  private warEvent() {
+    const pick = Math.random();
+    if (pick < 0.42) this.warBoom();
+    else if (pick < 0.8) this.warGunfire();
+    else this.warRumble();
   }
 
   get isMuted() {

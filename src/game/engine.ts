@@ -74,6 +74,7 @@ export interface GameSettings {
   invertY: boolean;
   fov: number; // 60 .. 110
   volume: number; // 0 .. 1
+  amb: number; // 0 .. 1 — ambience bed volume (eerie menu drone / battlefield)
   quality: QualityPreset;
   shadows: boolean;
   renderDistance: number; // meters (fog curtain + camera far)
@@ -90,6 +91,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   invertY: false,
   fov: 74,
   volume: 0.55,
+  amb: 0.85,
   quality: 'high',
   shadows: true,
   renderDistance: 235,
@@ -554,8 +556,20 @@ export class Game {
 
   // ------------------------------------------------------------ public API
 
+  /** First user gesture on a menu screen — boot audio + the eerie menu bed. */
+  primeMenuAudio() {
+    this.sfx.init();
+    this.sfx.setAmbience(this.phase === 'menu' ? 'menu' : 'game');
+  }
+
+  /** Sound engine access (UI sfx, ambience priming, debug handle). */
+  get sound(): SoundEngine {
+    return this.sfx;
+  }
+
   startGame() {
     this.sfx.init();
+    this.sfx.setAmbience('game');
     this.sfx.deploy();
     this.resetRun();
     this.requestLock();
@@ -602,6 +616,7 @@ export class Game {
       },
     });
     this.sfx.init();
+    this.sfx.setAmbience('game');
     this.sfx.deploy();
     // pre-place squad operators at their team bases BEFORE resetRun so the
     // bot fill counts every human (real positions stream in afterwards)
@@ -653,6 +668,7 @@ export class Game {
     this.pos.set(0, 0, 96);
     this.vel.set(0, 0, 0);
     if (document.pointerLockElement) document.exitPointerLock();
+    this.sfx.setAmbience('menu');
     this.setPhase('menu');
   }
 
@@ -759,6 +775,7 @@ export class Game {
     this.invertY = s.invertY;
     this.baseFov = THREE.MathUtils.clamp(Math.round(s.fov), 55, 120);
     this.sfx.setVolume(s.volume);
+    this.sfx.setAmbVolume(Math.max(0, Math.min(1, s.amb ?? 0.85)));
 
     const preset = QUALITY_PRESETS[s.quality] ?? QUALITY_PRESETS.high;
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
@@ -1786,6 +1803,7 @@ export class Game {
     this.fireHeld = false;
     this.adsHeld = false;
     if (document.pointerLockElement) document.exitPointerLock();
+    this.sfx.setAmbience('menu');
     this.setPhase('menu');
   }
 

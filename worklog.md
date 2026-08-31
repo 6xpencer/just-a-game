@@ -253,3 +253,24 @@ Work Log:
 
 Stage Summary:
 - Settings now credits the developer (Roberth Namoc); pause menu gained a safe QUIT TO MENU with yes/no confirmation; the downloadable Windows .exe was rebuilt with both features and re-verified end-to-end inside the packaged build.
+
+---
+Task ID: 14
+Agent: main (Z.ai Code)
+Task: Eerie thriller menu ambience + distinct in-game battlefield ambience + updated .exe
+
+Work Log:
+- src/game/audio.ts ambience system rebuilt as TWO distinct crossfaded beds (exported AmbienceMode 'off'|'menu'|'game'):
+  - MENU BED (eerie thriller): beating 48/48.7Hz sub-bass dread pulse, breathing triangle drone w/ 0.05Hz LFO, dissonant minor-second shimmer (196 + 207.5Hz) under a 900Hz lowpass, hollow moaning bandpass wind (520Hz Q2.4, dual LFOs on gain+frequency); randomized eerie events every 4.5-12.5s — ghostly descending vibrato wails, rusty metal creaks (descending bandpass blips), dread heart-thumps, cold whispers, dissonant low tolls — all fed through a NEW procedural convolution reverb (2.6s exp-decay stereo impulse).
+  - GAME BED (battlefield, deliberately different mood): the old desert wind (lowpass 420 + LFO) now game-ONLY, plus a higher gust layer (bandpass 950) and randomized distant-war events every 2.8-8.8s — far explosion booms, crackling far-firefight bursts, long low rumble swells.
+  - New API: setAmbience(mode) w/ ~2.5s setTargetAtTime crossfade between bed gains, setAmbVolume(v) on a dedicated ambBus, ambSnapshot() debug/verify hook; noise()/tone() gained optional `to: AudioNode` routing so bed events follow their bed fades; init() builds both beds once (gesture-gated), scheduler = one 900ms interval; dispose clears it.
+- engine.ts: GameSettings.amb (0-1, default 0.85) persisted in sandstorm_settings_v1; applySettings applies setAmbVolume; ambience switch points — startGame/startMultiplayer -> 'game', leaveToMenu + returnToLobby -> 'menu', new primeMenuAudio() (init + bed by phase) and public get sound().
+- GameShell.tsx: one-time capture pointerdown/keydown listener boots audio on the FIRST user gesture anywhere (browser autoplay policy) -> eerie drone fades in over the menu; __sandstormSnd debug handle exposed/cleaned; new AMBIENCE VOLUME slider (0-100%) under MASTER VOLUME with "EERIE MENU DRONE & BATTLEFIELD AMBIENCE" caption; desktop footer hint now says "EERIE AMBIENCE STARTS ON FIRST CLICK".
+- Verified E2E on the WEB dev server (agent-browser 1280x720): first click -> {mode:menu, menu:0.92, game:0, state:running}; DEPLOY SOLO -> ARM UP -> phase playing {mode:game, menu:0.095, game:0.905} (smooth crossfade observed); ESC -> QUIT TO MENU -> YES -> {mode:menu, menu:0.908 rising, game:0.092 falling}; pause keeps the battlefield bed (game gain 1) as designed; AMBIENCE slider live-drives engine ambVol (0.4 -> persisted to localStorage -> restored 0.85, runtime value follows); lint + tsc clean (only pre-existing examples/skills errors), zero page errors.
+- Rebuilt the desktop package via desktop/build-desktop.sh (electron 44.0.0, icon+metadata re-injected): 234MB portable exe, 173MB zip refreshed at public/downloads/OperationSandstorm-win64.zip (served HTTP 200); "AMBIENCE VOLUME"/eerieWail markers confirmed inside the packaged .next chunks.
+- Packaged smoke test (exact exe server code, ports pre-checked free): next:200 + relay socket.io:200; browser E2E on the packaged build — first click -> {mode:menu, menu:0.938, game:0}, download row present, DEPLOY -> phase playing {mode:game, menu:0.04, game:0.96}; test servers killed BY PID (Task 13 zombie lesson), ports verified freed.
+
+Stage Summary:
+- The main menu now plays a procedural eerie thriller ambience (sub-bass dread + dissonant shimmer + moaning wind + random wails/creaks/heartbeats/tolls through a generated reverb), starting on the first click; in-game the sound changes completely to a battlefield bed (desert wind + gusts + distant booms/firefights) with a smooth ~2.5s crossfade both ways (deploy / quit-to-menu / back-to-lobby).
+- New AMBIENCE VOLUME setting (0-100%) controls the beds independently of MASTER VOLUME; persisted per device.
+- Windows .exe rebuilt with everything; web + packaged builds both E2E-verified.

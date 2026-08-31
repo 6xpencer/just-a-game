@@ -23,6 +23,7 @@ import {
   type TeamSide,
 } from '@/game/engine';
 import { WEAPON_SPECS, type WeaponSpec } from '@/game/weapon';
+import type { SoundEngine } from '@/game/audio';
 import { NetClient, type LobbyPlayer, type ScoreRow, type TeamSize } from '@/game/net';
 
 interface FeedItem {
@@ -1162,6 +1163,7 @@ export default function GameShell() {
     });
     gameRef.current = game;
     (window as unknown as { __sandstorm?: Game }).__sandstorm = game;
+    (window as unknown as { __sandstormSnd?: SoundEngine }).__sandstormSnd = game.sound;
     const bestTimer = window.setTimeout(() => {
       if (!mountedRef.current) return;
       try {
@@ -1175,6 +1177,7 @@ export default function GameShell() {
       mountedRef.current = false;
       window.clearTimeout(bestTimer);
       delete (window as unknown as { __sandstorm?: Game }).__sandstorm;
+      delete (window as unknown as { __sandstormSnd?: SoundEngine }).__sandstormSnd;
       netRef.current?.disconnect();
       netRef.current = null;
       game.dispose();
@@ -1194,6 +1197,19 @@ export default function GameShell() {
     } catch {
       /* ignore */
     }
+  }, []);
+
+  useEffect(() => {
+    // browsers only allow audio after a user gesture — the FIRST click/keypress
+    // anywhere boots the AudioContext and starts the eerie menu ambience bed
+    // (deploying later swaps it for the battlefield bed)
+    const prime = () => gameRef.current?.primeMenuAudio();
+    window.addEventListener('pointerdown', prime, { capture: true, once: true });
+    window.addEventListener('keydown', prime, { capture: true, once: true });
+    return () => {
+      window.removeEventListener('pointerdown', prime, { capture: true });
+      window.removeEventListener('keydown', prime, { capture: true });
+    };
   }, []);
 
   useEffect(() => {
@@ -1955,7 +1971,7 @@ export default function GameShell() {
                 <div className="mt-2.5 text-center text-[10px] tracking-[0.25em] text-white/35">
                   {isTouchDevice
                     ? 'TOUCH PAD ENABLES FIRE · ADS · JUMP · CROUCH · SPRINT · SLOTS · DRAG RIGHT SIDE TO LOOK'
-                    : 'DEPLOY GOES FULLSCREEN — CTRL+W IS LOCKED OUT · ESC = MINIMIZE / PAUSE · M MUTES'}
+                    : 'EERIE AMBIENCE STARTS ON FIRST CLICK · DEPLOY GOES FULLSCREEN — CTRL+W LOCKED OUT · ESC = PAUSE · M MUTES'}
                 </div>
               </div>
             </div>
@@ -2832,6 +2848,26 @@ export default function GameShell() {
                 className="h-2 w-full cursor-pointer accent-amber-400"
                 aria-label="Master volume"
               />
+            </div>
+
+            <div className="mt-3">
+              <div className="mb-1 flex justify-between text-[11px] tracking-[0.2em] text-white/60">
+                <span>AMBIENCE VOLUME</span>
+                <span>{Math.round(settings.amb * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={settings.amb}
+                onChange={(e) => updateSetting('amb', Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-amber-400"
+                aria-label="Ambience volume"
+              />
+              <div className="mt-1 text-[10px] tracking-[0.15em] text-white/35">
+                EERIE MENU DRONE &amp; BATTLEFIELD AMBIENCE
+              </div>
             </div>
 
             {/* GRAPHICS */}
