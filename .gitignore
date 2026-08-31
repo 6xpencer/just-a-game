@@ -52,3 +52,6 @@ prompt
 server.log
 # Skills directory
 /skills/
+# game builds - do not commit large zips, use GitHub Releases instead
+public/downloads/
+
